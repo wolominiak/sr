@@ -4,6 +4,7 @@ import { html, raw } from './html.js';
 import { getSettings, now } from './db.js';
 import { cookies, limiter } from './auth.js';
 import { norm } from './rules.js';
+import { DESCRIPTIONS } from './descriptions.js';
 import { icon, mark } from './icons.js';
 import { jsonLd, crumbs, videoLd, videoEntry, isSearchBot } from './seo.js';
 
@@ -118,6 +119,7 @@ ${page < pages && html`<a href="${link(req, { page: page + 1 })}" rel="next">Nex
   const sorter = (req, sort) => html`<nav class="sort" aria-label="Sort">${Object.entries(SORTS).map(([k, [label]]) => html`<a href="${link(req, { sort: k === 'new' ? null : k, page: null })}" class="${k === sort ? 'on' : ''}">${label}</a>`)}</nav>`;
   const pageNo = (req) => Math.min(Math.max(1, parseInt(req.query.page, 10) || 1), 1000);
   const sortOf = (req) => (Object.hasOwn(SORTS, String(req.query.sort)) ? req.query.sort : 'new');
+  const short = (t) => { if (t.length <= 170) return t; const i = t.lastIndexOf('. ', 170); return i > 60 ? t.slice(0, i + 1) : `${t.slice(0, t.lastIndexOf(' ', 165))}...`; };
   const paged = (title, page) => (page > 1 ? `${title}, page ${page}` : title);
   const base = (req, page) => req.path + (page > 1 ? `?page=${page}` : '');
   /** Opis kategorii z jej własnych danych, liczony z ostatnich 400 filmów i trzymany godzinę. */
@@ -202,8 +204,10 @@ ${fresh.length >= 24 - 6 && section('Full length', '/videos?sort=long', grid(top
     const page = pageNo(req), sort = sortOf(req);
     const list = db.prepare(`SELECT v.* FROM video_categories vc JOIN videos v ON v.id = vc.video_id WHERE vc.category_id = ? AND v.status = 'published' ORDER BY ${SORTS[sort][1]} LIMIT ? OFFSET ?`).all(cat.id, PER_PAGE, (page - 1) * PER_PAGE);
     const about = aboutCategory(cat);
-    const intro = cat.description || `Browse ${num(cat.video_count)} ${name} videos${about.minutes ? `, typically around ${about.minutes} minutes long` : ''}.${about.near.length > 2 ? ` Often found together with ${about.near.slice(0, 3).map(label).join(', ')}.` : ''}`;
-    layout(req, res, { title: paged(`${name} videos`, page), description: paged(intro, page).slice(0, 300), current: cat.slug, path: base(req, page), noindex: !list.length || sort !== 'new',
+    const written = cat.description || DESCRIPTIONS[cat.slug];
+    const size = `${num(cat.video_count)} ${name} videos${about.minutes ? `, typically around ${about.minutes} minutes long` : ''}.`;
+    const intro = written ? `${written} ${size}` : `Browse ${size}${about.near.length > 2 ? ` Often found together with ${about.near.slice(0, 3).map(label).join(', ')}.` : ''}`;
+    layout(req, res, { title: paged(`${name} videos`, page), description: paged(short(intro), page), current: cat.slug, path: base(req, page), noindex: !list.length || sort !== 'new',
       ld: [crumbs(site(), [[res.locals.s.site_name, cat.segment === 'straight' ? '/' : `/${cat.segment}`], ['Categories', '/categories'], [name, `/c/${cat.slug}`]])],
       body: html`<div class="head"><h1>${name} <small>${num(cat.video_count)}</small></h1>${sorter(req, sort)}</div>${page === 1 && html`<p class="intro">${intro}</p>`}${list.length ? grid(list, res) : html`<p>No videos in this category yet.</p>`}${pager(req, page, cat.video_count)}${about.near.length > 0 && html`<h2 class="gap">Related categories</h2><p class="chips">${about.near.map((c) => html`<a href="/c/${c.slug}">${label(c)}</a>`)}</p>`}` });
   });

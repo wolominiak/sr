@@ -81,6 +81,8 @@ test('SEO: dane strukturalne, mapa wideo, opisy, warianty sortowania, weryfikacj
   const map = await get('/sitemap-0.xml'); assert.match(map, /<video:title>Tricky &lt;\/script&gt; &amp; more</); assert.match(map, /<video:family_friendly>no/);
   assert.match(await get('/sitemap.xml'), /sitemap-0\.xml/); assert.doesNotMatch(await get('/sitemap.xml'), /sitemap-1\.xml/);
   const cat = await get('/c/couple'); assert.match(cat, /Browse 2 Couple videos, typically around 5 minutes long/); assert.match(cat, /Related categories/); assert.doesNotMatch(cat, /content="noindex"/);
+  db.prepare("UPDATE categories SET name = 'POV', slug = 'pov' WHERE slug = 'outdoor'").run();
+  const pov = await get('/c/pov'); assert.match(pov, /<p class="intro">Filmed from the point of view.*2 POV videos, typically around 5 minutes long\.<\/p>/); assert.match(pov, /name="description" content="Filmed from[^"]{40,170}\."/);
   const sorted = await get('/c/couple?sort=popular'); assert.match(sorted, /content="noindex"/); assert.match(sorted, /rel="canonical" href="https:\/\/s\.example\/c\/couple"/);
 });
 test('robot Google jest potwierdzany przez DNS', async () => {

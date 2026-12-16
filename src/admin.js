@@ -4,6 +4,7 @@ import { getSettings, setSetting, setCategoryStatus, recount, now } from './db.j
 import { cookies, limiter } from './auth.js';
 import { previewFeed, sourceKey, registerCategories } from './importer.js';
 import { FIELDS } from './parse.js';
+import { DESCRIPTIONS } from './descriptions.js';
 import { verifyCode } from './seo.js';
 import { REASONS, clock, clientIp, country } from './public.js';
 
@@ -192,7 +193,7 @@ ${!list.length ? html`<p>Brak filmów w tym widoku.</p>` : html`<form method="po
   /* Kategorie */
   r.get('/categories', (req, res) => {
     const list = db.prepare("SELECT * FROM categories ORDER BY status = 'active', name COLLATE NOCASE").all();
-    const row = (c) => html`<tr><td><form method="post" action="/admin/categories/${c.id}" class="inline">${csrf(res)}<input name="name" value="${c.name}" aria-label="Nazwa kategorii" maxlength="60"><textarea name="description" rows="1" maxlength="1000" aria-label="Opis kategorii" placeholder="Opis po angielsku. Pusty: tworzy się sam">${c.description}</textarea><button>Zapisz</button></form></td><td class="r">${n(c.video_count)}</td><td class="r">${n(c.rejected_count)}</td><td class="actions">${c.locked ? html`<small>zablokowana na stałe</small>` : c.status === 'blocked' ? btn(res, `/admin/categories/${c.id}`, 'Odblokuj', '', `Odblokować "${c.name}"? Potwierdzasz, że masz dokumenty na wiek i zgodę osób w tych nagraniach.`, { status: 'active' }) : btn(res, `/admin/categories/${c.id}`, 'Zablokuj', '', `Zablokować "${c.name}"? Jej filmy znikną ze strony.`, { status: 'blocked' })}</td></tr>`;
+    const row = (c) => html`<tr><td><form method="post" action="/admin/categories/${c.id}" class="inline">${csrf(res)}<input name="name" value="${c.name}" aria-label="Nazwa kategorii" maxlength="60"><textarea name="description" rows="1" maxlength="1000" aria-label="Opis kategorii" placeholder="${DESCRIPTIONS[c.slug] ?? 'Opis po angielsku. Pusty: tworzy się sam'}">${c.description}</textarea><button>Zapisz</button></form></td><td class="r">${n(c.video_count)}</td><td class="r">${n(c.rejected_count)}</td><td class="actions">${c.locked ? html`<small>zablokowana na stałe</small>` : c.status === 'blocked' ? btn(res, `/admin/categories/${c.id}`, 'Odblokuj', '', `Odblokować "${c.name}"? Potwierdzasz, że masz dokumenty na wiek i zgodę osób w tych nagraniach.`, { status: 'active' }) : btn(res, `/admin/categories/${c.id}`, 'Zablokuj', '', `Zablokować "${c.name}"? Jej filmy znikną ze strony.`, { status: 'blocked' })}</td></tr>`;
     const table = (rows) => html`<div class="scroll"><table><thead><tr><th>Nazwa</th><th class="r">Filmy na stronie</th><th class="r">Odrzucone przy imporcie</th><th></th></tr></thead><tbody>${rows.map(row)}</tbody></table></div>`;
     const blocked = list.filter((c) => c.status === 'blocked'), active = list.filter((c) => c.status === 'active');
     page(req, res, 'Kategorie', !list.length ? html`<p>Kategorie pojawią się po pierwszym imporcie.</p>` : html`<h2>Zablokowane (${blocked.length})</h2><p class="hint">Kategorie o podwyższonym ryzyku są blokowane na start. Odblokuj te, na które masz dokumenty. Filmy wrócą do akceptacji, a feedy pobiorą się od nowa.</p>${blocked.length > 0 && table(blocked)}<h2>Aktywne (${active.length})</h2>${table(active)}`);
