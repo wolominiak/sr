@@ -8,7 +8,8 @@ if (password.length < 12) {
   process.exit(1);
 }
 const db = openDb();
-enforceRules(db);
+console.log('Sprawdzam zasady treści w bazie, przy dużej bazie może to potrwać kilka minut...');
+console.log(`Ukryte filmy: ${enforceRules(db)}`);
 const scheduler = startScheduler(db);
 const port = Number(process.env.PORT) || 3000;
 const server = createApp(db, { password, tick: scheduler.tick }).listen(port, () => console.log(`Portal działa na porcie ${port}`));

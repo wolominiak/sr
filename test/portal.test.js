@@ -39,7 +39,7 @@ test('adresy playera i czas', () => {
   assert.equal(seconds('12m 5s'), 725); assert.equal(seconds(''), null);
 });
 test('twarde zasady', () => {
-  for (const t of ['Hidden-Camera video', 'she is 17 years old', 'Voyeur', '16yo']) assert.ok(hardMatch(t), t);
+  for (const t of ['Security cam', 'Upskirts Panchira', 'Hidden-Camera video', 'she is 17 years old', 'Voyeur', '16yo']) assert.ok(hardMatch(t), t);
   for (const t of ['Kidnap of hearts', '18 years old', 'A 45 year old couple', 'Minority report']) assert.equal(hardMatch(t), null, t);
 });
 test('import: kategorie, blokady, powtórka, usunięte', async () => {

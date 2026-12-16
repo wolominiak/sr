@@ -99,22 +99,26 @@ function migrate(db) {
 }
 
 /** Przy starcie: twarde zasady obejmują też to, co jest już w bazie. */
-export const enforceRules = (db) => db.transaction(() => {
+export function enforceRules(db) {
   const lock = db.prepare("UPDATE categories SET status = 'blocked', locked = 1 WHERE id = ?");
   const hideCat = db.prepare(`UPDATE videos SET status = 'hidden', status_reason = 'rules'
-    WHERE status != 'removed' AND id IN (SELECT video_id FROM video_categories WHERE category_id = ?)`);
+    WHERE status != 'removed' AND coalesce(status_reason, '') != 'rules' AND id IN (SELECT video_id FROM video_categories WHERE category_id = ?)`);
   const hide = db.prepare("UPDATE videos SET status = 'hidden', status_reason = 'rules' WHERE id = ?");
+  const next = db.prepare("SELECT id, title, tags, status FROM videos WHERE id > ? ORDER BY id LIMIT 20000");
   let n = 0;
-  for (const c of db.prepare('SELECT * FROM categories').all()) {
-    const hard = hardMatch(c.name) || hardMatch(c.slug);
-    if (hard) { if (!c.locked || c.status !== 'blocked') lock.run(c.id); n += hideCat.run(c.id).changes; }
+  db.transaction(() => {
+    for (const c of db.prepare('SELECT * FROM categories').all()) {
+      if (hardMatch(c.name) || hardMatch(c.slug)) { if (!c.locked || c.status !== 'blocked') lock.run(c.id); n += hideCat.run(c.id).changes; }
+    }
+  }).immediate();
+  // Porcjami, żeby duża baza mieściła się w pamięci małego serwera.
+  for (let last = 0, rows; (rows = next.all(last)).length; last = rows.at(-1).id) {
+    const bad = rows.filter((v) => (v.status === 'published' || v.status === 'pending') && (hardMatch(v.title) || v.tags.split(', ').some(hardMatch)));
+    if (bad.length) db.transaction(() => { for (const v of bad) n += hide.run(v.id).changes; }).immediate();
   }
-  for (const v of db.prepare("SELECT id, title, tags FROM videos WHERE status IN ('published', 'pending')").all()) {
-    if (hardMatch(v.title) || v.tags.split(', ').some(hardMatch)) n += hide.run(v.id).changes;
-  }
-  recount(db);
+  if (n) recount(db);
   return n;
-})();
+}
 
 export function openDb(path = process.env.DB_PATH || './data/portal.db') {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
