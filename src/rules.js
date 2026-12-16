@@ -10,10 +10,7 @@ const YOUNG_AGE = /(^|\D)(1[0-7]|[1-9]) ?(yo|y o|yr old|yrs old|year old|years o
 
 /** Kategorie zablokowane na start. Admin może je odblokować, gdy ma dokumenty. */
 const SOFT_CATEGORIES = [
-  'celebrity', 'celebrities', 'amateur', 'amateurs', 'homemade', 'casting', 'exhibitionism', 'exhibitionist', 'flashing',
-  'chaturbate', 'bongacams', 'cam4', 'stripchat', 'myfreecams', 'camsoda', 'livejasmin', 'webcam', 'webcams', 'onlyfans',
-  'runetki', 'ruscams', 'xlovecam', 'selfshot', 'dilettante', 'locker room',
-  'teen', 'teens', 'schoolgirl', 'emo', 'old young', 'old and young', 'drunk', 'sleeping', 'public',
+  'celebrity', 'celebrities', 'public',
 ];
 
 export const norm = (s) => String(s ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
