@@ -1,8 +1,9 @@
 FROM node:22-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production DB_PATH=/app/data/portal.db
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+COPY package.json package-lock.json .npmrc ./
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+RUN node -e "new (require('better-sqlite3'))(':memory:').exec('create virtual table t using fts5(a)')"
 COPY src ./src
 COPY public ./public
 RUN mkdir data && chown node:node data
