@@ -114,10 +114,14 @@ test('HTTP: wersja robocza, bramka wieku, zgłoszenie, panel', async (t) => {
   const login = await post('/admin/login', { password: 'bardzo-dlugie-haslo' }); const cookie = login.headers.get('set-cookie').split(';')[0];
   assert.match((await post('/admin/login', { password: 'zle' })).headers.get('location'), /err=/);
   assert.equal((await post('/admin/public', { on: '0' }, cookie)).status, 403);
-  for (const p of ['/admin', '/admin/feeds', '/admin/feeds/1', '/admin/videos', '/admin/videos?status=published&q=%25', '/admin/categories', '/admin/reports', '/admin/settings']) assert.equal((await get(p, cookie)).status, 200, p);
+  for (const p of ['/admin', '/admin/feeds', '/admin/feeds/1', '/admin/videos', '/admin/videos/1', '/admin/descriptions', '/admin/videos?status=published&q=%25', '/admin/categories', '/admin/reports', '/admin/settings']) assert.equal((await get(p, cookie)).status, 200, p);
   const csrf = /name="csrf" value="([^"]+)"/.exec(await (await get('/admin/reports', cookie)).text())[1];
   await post('/admin/videos', { csrf, do: 'publish', ids: '1' }, cookie); assert.equal(db.prepare('SELECT status FROM videos WHERE id = 1').get().status, 'hidden');
   await post('/admin/reports/1', { csrf, do: 'close' }, cookie); assert.equal(db.prepare('SELECT status FROM videos WHERE id = 1').get().status, 'published');
+  await post('/admin/descriptions', { csrf, rows: '1 | A written description.\n999 | none\n2 | hidden camera clip' }, cookie);
+  assert.deepEqual(db.prepare('SELECT description d FROM videos WHERE id < 3 ORDER BY id').all().map((x) => x.d), ['A written description.', '']);
+  html = await (await get('/v/1/first-sample-title', 'age=1')).text(); assert.match(html, /<p class="about">A written description\.<\/p>/); assert.match(html, /<p class="about soft">[^]*?Added on \w+ \d+, \d{4}/);
+  await post('/admin/videos/1', { csrf, title: 'Renamed zebra', description: '' }, cookie); assert.match(await (await get('/search?q=zebra', 'age=1')).text(), /Renamed zebra/); assert.doesNotMatch(await (await get('/search?q=sample', 'age=1')).text(), /\/v\/1\//);
   await post('/admin/feeds', { csrf, urls: 'https://a.example/1\nhttps://b.example/2\nzly', kind: 'active', interval_min: '60' }, cookie); assert.equal(db.prepare('SELECT count(*) n FROM feeds').get().n, 3);
   process.env.CLOUDFLARE = '1'; t.after(() => delete process.env.CLOUDFLARE);
   const gb = (p) => fetch(base + p, { headers: { 'cf-ipcountry': 'GB' } });
@@ -128,7 +132,7 @@ test('link TubeCorporate: pełne kolumny, bez zablokowanych kategorii, układ ja
   const id = addFeed(db, { url: `https://hclips.example/admin/feeds/embed/?categories=${cats}&feed_format=csv&limit=100&csv_separator=%7C&csv_columns=embed` });
   let asked;
   const r = await runFeed(db, id, async (u) => { asked = new URL(u).searchParams; return ['ID|Title|Categories|Tags|Duration|Main thumbnail|Embed code', ...[1, 2, 3].map((i) => `1072920${i}|Title ${i}|Beach,Couple${i === 3 ? ',Celebrity' : ''}||19${i}0|https://img.example/contents/240x180/${i}.jpg|<iframe width="640" height="360" src="https://play.example.com/embed/1072920${i}/" frameborder="0" allowfullscreen></iframe>`)].join('\n'); });
-  assert.equal(asked.get('csv_columns'), 'id|title|categories|tags|duration|main_screenshot|embed'); assert.equal(asked.get('categories'), 'Beach,Couple');
+  assert.equal(asked.get('csv_columns'), 'id|title|categories|tags|duration|main_screenshot|embed|description'); assert.equal(asked.get('categories'), 'Beach,Couple');
   assert.equal(r.status, 'ok', r.message); assert.equal(r.added, 2); assert.equal(r.rejected, 1);
   const v = db.prepare('SELECT * FROM videos').get(); assert.equal(v.external_id, '10729201'); assert.equal(v.duration, 1910); assert.equal(v.thumb_url, 'https://img.example/contents/240x180/1.jpg');
   const state = Object.fromEntries(db.prepare('SELECT * FROM categories').all().map((c) => [c.slug, `${c.status}${c.locked}`]));
@@ -143,4 +147,15 @@ test('przy starcie zasady obejmują filmy i kategorie już zapisane w bazie', as
   enforceRules(db);
   assert.equal(count(db, 'published'), 0); assert.equal(db.prepare('SELECT count(*) n FROM videos WHERE status_reason = ?').get('rules').n, 2);
   assert.equal(setCategoryStatus(db, cat, 'active'), false); assert.equal(count(db, 'pending'), 0);
+});
+test('ucięty tytuł jest uzupełniany z opisu, także przy zapisanym przypisaniu kolumn', async () => {
+  const db = openDb(':memory:'), id = addFeed(db, { url: 'https://hclips.example/admin/feeds/embed/?feed_format=csv&csv_columns=embed' });
+  const row = (i, t, d) => `${i}|${t}|Couple||60${i % 10}|https://img.example/${i}.jpg|<iframe src="https://p.example/embed/${i}/"></iframe>${d === undefined ? '' : `|${d}`}`;
+  const head = 'ID|Title|Categories|Tags|Duration|Main thumbnail|Embed code';
+  await runFeed(db, id, async () => [head, row(5001, 'A long evening at the'), row(5002, 'Same title here'), row(5003, 'Nice and quiet clip...')].join('\n'));
+  assert.equal(count(db, 'published'), 3);
+  await runFeed(db, id, async () => [`${head}|Description`, row(5001, 'A long evening at the', 'A long evening at the old house'), row(5002, 'Same title here', 'Same title here'), row(5003, 'Nice and quiet clip...', 'Nice and quiet clip secretly recorded'), row(5004, 'Brand new one', 'Completely different text that is clearly longer than the title')].join('\n'));
+  const v = Object.fromEntries(db.prepare('SELECT * FROM videos').all().map((x) => [x.external_id, x]));
+  assert.equal(v[5001].title, 'A long evening at the old house'); assert.equal(v[5001].slug, 'a-long-evening-at-the'); assert.equal(v[5002].description, '');
+  assert.equal(v[5003].status_reason, 'rules'); assert.match(v[5004].description, /^Completely different/);
 });

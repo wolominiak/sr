@@ -43,7 +43,7 @@ export async function download(address) {
   throw new Error('Za dużo przekierowań w linku feedu.');
 }
 
-const KVS_COLUMNS = { active: 'id|title|categories|tags|duration|main_screenshot|embed', deleted: 'id' };
+const KVS_COLUMNS = { active: 'id|title|categories|tags|duration|main_screenshot|embed|description', deleted: 'id' };
 
 /** Linki /admin/feeds/ (TubeCorporate) same dostają potrzebne kolumny i tracą zablokowane kategorie. */
 export function prepareUrl(db, feed) {
@@ -98,6 +98,10 @@ export async function runFeed(db, feedId, fetchText = download) {
       message = feed.url.includes('{last_id}') || feed.kind === 'deleted' ? 'Brak nowych pozycji.' : 'Feed jest pusty.';
     } else {
       const mapping = feed.mapping ? JSON.parse(feed.mapping) : detectMapping(parsed);
+      if (feed.mapping && mapping.description === undefined) {
+        const i = parsed.columns.findIndex((x) => /^descr/i.test(x));
+        if (i >= 0 && !Object.values(mapping).includes(i)) mapping.description = i;
+      }
       message = feed.kind === 'deleted' ? importDeleted(db, feed, parsed.rows, mapping, c) : importActive(db, feed, parsed.rows, mapping, c);
       if (!feed.mapping) db.prepare('UPDATE feeds SET mapping = ? WHERE id = ?').run(JSON.stringify(mapping), feedId);
     }
@@ -126,12 +130,16 @@ function importActive(db, feed, rows, mapping, c) {
   const q = {
     seen: db.prepare('SELECT 1 FROM videos WHERE (source_key = ? AND external_id = ?) OR embed_url = ?'),
     thumb: db.prepare('UPDATE videos SET thumb_url = ? WHERE source_key = ? AND external_id = ? AND thumb_url IS NOT ?'),
+    // Uzupełnia ucięty tytuł. Adres strony zostaje, żeby nie tracić pozycji w Google.
+    short: db.prepare("SELECT id FROM videos WHERE source_key = ? AND external_id = ? AND length(title) < length(?) AND instr(lower(?), lower(rtrim(title, '. ')) ) = 1"),
+    title: db.prepare('UPDATE videos SET title = ? WHERE id = ?'),
+    hide: db.prepare("UPDATE videos SET status = 'hidden', status_reason = 'rules' WHERE id = ? AND status != 'removed'"),
     dead: db.prepare('SELECT 1 FROM tombstones WHERE source_key = ? AND external_id = ?'),
     cat: db.prepare('SELECT * FROM categories WHERE slug = ?'),
     addCat: db.prepare('INSERT INTO categories (name, slug, status, locked, segment) VALUES (?, ?, ?, ?, ?)'),
     catRejected: db.prepare('UPDATE categories SET rejected_count = rejected_count + 1 WHERE id = ?'),
-    add: db.prepare(`INSERT INTO videos (source_key, external_id, feed_id, title, slug, embed_url, thumb_url, duration, tags, segment, status, created_at, published_at)
-      VALUES (@source_key, @external_id, @feed_id, @title, @slug, @embed_url, @thumb_url, @duration, @tags, @segment, @status, @at, @published_at)`),
+    add: db.prepare(`INSERT INTO videos (source_key, external_id, feed_id, title, description, slug, embed_url, thumb_url, duration, tags, segment, status, created_at, published_at)
+      VALUES (@source_key, @external_id, @feed_id, @title, @description, @slug, @embed_url, @thumb_url, @duration, @tags, @segment, @status, @at, @published_at)`),
     link: db.prepare('INSERT OR IGNORE INTO video_categories VALUES (?, ?)'),
   };
   const items = rows.map((r) => toItem(r, mapping));
@@ -156,6 +164,8 @@ function importActive(db, feed, rows, mapping, c) {
     if (!hosts.includes(it.embed.hostname)) { c.invalid++; wrongHost++; return; }
     if (q.seen.get(feed.source_key, it.external_id, it.embed.href) || q.dead.get(feed.source_key, it.external_id)) {
       if (it.thumb) q.thumb.run(it.thumb, feed.source_key, it.external_id, it.thumb);
+      const cut = q.short.get(feed.source_key, it.external_id, it.title, it.title);
+      if (cut) { q.title.run(it.title, cut.id); if (hardMatch(it.title)) q.hide.run(cut.id); }
       c.duplicates++; return;
     }
     const cats = [];
@@ -171,8 +181,8 @@ function importActive(db, feed, rows, mapping, c) {
       cats.push(cat);
     }
     const blocked = cats.filter((x) => x.status === 'blocked');
-    const text = [it.title, ...it.tags, ...it.categories].join(' | ');
-    if (blocked.length || hardMatch(it.title) || [...it.tags, ...it.categories].some(hardMatch) || customMatch(text, terms)
+    const text = [it.title, it.description, ...it.tags, ...it.categories].join(' | ');
+    if (blocked.length || hardMatch(it.title) || hardMatch(it.description) || [...it.tags, ...it.categories].some(hardMatch) || customMatch(text, terms)
       || (minDuration && it.duration && it.duration < minDuration)) {
       blocked.forEach((b) => q.catRejected.run(b.id));
       c.rejected++;
@@ -181,7 +191,7 @@ function importActive(db, feed, rows, mapping, c) {
     // Bez kategorii filtr prawie nic nie wie o filmie, więc decyzja należy do człowieka.
     const publish = feed.publish_mode === 'auto' && cats.length > 0;
     const id = q.add.run({
-      source_key: feed.source_key, external_id: it.external_id, feed_id: feed.id, title: it.title, slug: slugify(it.title),
+      source_key: feed.source_key, external_id: it.external_id, feed_id: feed.id, title: it.title, description: it.description, slug: slugify(it.title),
       embed_url: it.embed.href, thumb_url: it.thumb, duration: it.duration, tags: it.tags.join(', '), segment: segmentOf(it.categories),
       status: publish ? 'published' : 'pending', at: now(), published_at: publish ? now() : null,
     }).lastInsertRowid;

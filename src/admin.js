@@ -5,6 +5,7 @@ import { cookies, limiter } from './auth.js';
 import { previewFeed, sourceKey, registerCategories } from './importer.js';
 import { FIELDS } from './parse.js';
 import { DESCRIPTIONS } from './descriptions.js';
+import { hardMatch } from './rules.js';
 import { verifyCode } from './seo.js';
 import { REASONS, clock, clientIp, country } from './public.js';
 
@@ -26,7 +27,7 @@ export function adminRoutes(db, { auth, tick = () => {}, fetchText }) {
   const page = (req, res, title, body) => {
     const pending = db.prepare("SELECT count(*) n FROM videos WHERE status = 'pending'").get().n;
     const reports = db.prepare("SELECT count(*) n FROM reports WHERE status = 'open'").get().n;
-    const nav = [['/admin', 'Pulpit'], ['/admin/feeds', 'Feedy'], ['/admin/videos', 'Filmy', pending], ['/admin/categories', 'Kategorie'], ['/admin/reports', 'Zgłoszenia', reports], ['/admin/settings', 'Ustawienia']];
+    const nav = [['/admin', 'Pulpit'], ['/admin/feeds', 'Feedy'], ['/admin/videos', 'Filmy', pending], ['/admin/descriptions', 'Opisy'], ['/admin/categories', 'Kategorie'], ['/admin/reports', 'Zgłoszenia', reports], ['/admin/settings', 'Ustawienia']];
     const here = `/admin${req.path === '/' ? '' : `/${req.path.split('/')[1]}`}`;
     res.send(String(html`<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${title} - panel</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/admin.css"><script src="/static/admin.js" defer></script></head><body>
@@ -170,7 +171,7 @@ ${prev && html`<section><h2>Podgląd</h2><p>Format ${prev.format.toUpperCase()},
 <form class="filter"><input type="hidden" name="status" value="${f.status}"><input type="search" name="q" value="${req.query.q ?? ''}" placeholder="Szukaj w tytułach" aria-label="Szukaj w tytułach"><select name="feed" aria-label="Feed">${sel('', 'Wszystkie feedy', req.query.feed ?? '')}${feeds.map((x) => sel(x.id, x.name, req.query.feed))}</select><button>Filtruj</button></form>
 ${!list.length ? html`<p>Brak filmów w tym widoku.</p>` : html`<form method="post" action="/admin/videos" data-confirm="">${csrf(res)}<input type="hidden" name="back" value="${qs}">
 <div class="bulk"><label class="check"><input type="checkbox" data-all> Zaznacz stronę</label>${f.status !== 'published' && f.status !== 'removed' && html`<button name="do" value="publish" class="main">Opublikuj zaznaczone</button>`}${f.status !== 'hidden' && f.status !== 'removed' && html`<button name="do" value="hide">Ukryj</button>`}${f.status !== 'removed' && html`<button name="do" value="remove" class="red" data-ask="Usunąć zaznaczone filmy na stałe? Nie wrócą przy następnym imporcie.">Usuń na stałe</button>`}${f.status === 'pending' && html`<button name="do" value="publish_all" data-ask="Opublikować wszystkie filmy z tego widoku (${n(total)})?">Opublikuj wszystkie (${n(total)})</button>`}</div>
-<ul class="vids">${list.map((v) => html`<li><label><input type="checkbox" name="ids" value="${v.id}"><span class="t">${v.thumb_url && html`<img src="${v.thumb_url}" alt="" loading="lazy">`}<i>${clock(v.duration)}</i></span><b>${v.title}</b><small>${v.cats}</small></label><small><a href="${v.embed_url}" target="_blank" rel="noopener noreferrer">Obejrzyj</a>${v.status_reason && html`, ${WHY[v.status_reason] ?? v.status_reason}`}</small></li>`)}</ul></form>
+<ul class="vids">${list.map((v) => html`<li><label><input type="checkbox" name="ids" value="${v.id}"><span class="t">${v.thumb_url && html`<img src="${v.thumb_url}" alt="" loading="lazy">`}<i>${clock(v.duration)}</i></span><b>${v.title}</b><small>${v.cats}</small></label><small><a href="${v.embed_url}" target="_blank" rel="noopener noreferrer">Obejrzyj</a> <a href="/admin/videos/${v.id}">Edytuj</a>${v.status_reason && html`, ${WHY[v.status_reason] ?? v.status_reason}`}</small></li>`)}</ul></form>
 <p class="pages">${p > 1 && html`<a href="?${qs}&page=${p - 1}">Poprzednia</a>`} Strona ${p} z ${Math.ceil(total / 50)} ${p * 50 < total && html`<a href="?${qs}&page=${p + 1}">Następna</a>`}</p>`}`);
   });
   r.post('/videos', (req, res) => {
@@ -188,6 +189,43 @@ ${!list.length ? html`<p>Brak filmów w tym widoku.</p>` : html`<form method="po
     recount(db);
     const skipped = req.body.do === 'publish' && count < ids.length ? ` Pominięto ${ids.length - count}: zablokowana kategoria, zasady treści albo otwarte zgłoszenie.` : '';
     go(res, back, `Zmieniono filmów: ${n(count)}.${skipped}`);
+  });
+
+  const saveText = (id, title, description) => {
+    const bad = hardMatch(title ?? '') || hardMatch(description);
+    if (bad) return bad;
+    if (title) db.prepare('UPDATE videos SET title = ? WHERE id = ? AND title != ?').run(title, id, title);
+    db.prepare('UPDATE videos SET description = ? WHERE id = ?').run(description, id);
+    return null;
+  };
+  r.get('/videos/:id', (req, res) => {
+    const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(Number(req.params.id) || 0);
+    if (!v) return go(res, '/admin/videos', 'Nie ma takiego filmu.', true);
+    page(req, res, 'Edycja filmu', html`<form method="post" action="/admin/videos/${v.id}" class="form panel">${csrf(res)}<label>Tytuł<input name="title" value="${v.title}" maxlength="200" required></label><label>Opis po angielsku<textarea name="description" rows="5" maxlength="2000">${v.description}</textarea></label><p class="hint">Pojawi się pod playerem i w Google. Adres strony filmu się nie zmieni.</p><button class="main">Zapisz</button></form>${v.status === 'published' && html`<p><a href="/v/${v.id}/${v.slug}" target="_blank" rel="noopener">Zobacz na stronie</a></p>`}`);
+  });
+  r.post('/videos/:id', (req, res) => {
+    const id = Number(req.params.id) || 0, bad = saveText(id, String(req.body.title ?? '').trim().slice(0, 200), String(req.body.description ?? '').trim().slice(0, 2000));
+    go(res, `/admin/videos/${id}`, bad ? `Nie zapisano. Zasady treści nie dopuszczają: ${bad}.` : 'Zapisano.', Boolean(bad));
+  });
+  r.get('/descriptions', (req, res) => {
+    const list = db.prepare("SELECT id, title, duration, views FROM videos WHERE status = 'published' ORDER BY views DESC, id DESC LIMIT 400").all();
+    const has = db.prepare('SELECT description FROM videos WHERE id = ?'), cats = db.prepare("SELECT group_concat(c.name, ', ') g FROM video_categories x JOIN categories c ON c.id = x.category_id WHERE x.video_id = ?");
+    const todo = list.filter((v) => !has.get(v.id).description).slice(0, 50);
+    const done = db.prepare("SELECT count(*) n FROM videos WHERE description != ''").get().n;
+    page(req, res, 'Opisy filmów', html`<p>Własny opis ma ${n(done)} filmów. Pozostałe mają automatyczny akapit z czasem, datą i kategoriami.</p>
+<section class="panel"><h2>Najpopularniejsze bez opisu</h2><p class="hint">ID, tytuł, czas, wyświetlenia, kategorie. Kliknij w pole, zaznacz wszystko i skopiuj.</p><textarea rows="12" readonly aria-label="Lista filmów bez opisu">${todo.map((v) => `${v.id} | ${v.title} | ${clock(v.duration)} | ${v.views} | ${cats.get(v.id).g ?? ''}`).join('\n')}</textarea></section>
+<section class="panel"><h2>Wklej gotowe opisy</h2><form method="post" action="/admin/descriptions" class="form">${csrf(res)}<label>Jeden film w wierszu: ID | opis<textarea name="rows" rows="12" required placeholder="12345 | Opis filmu po angielsku."></textarea></label><button class="main">Zapisz opisy</button></form></section>`);
+  });
+  r.post('/descriptions', (req, res) => {
+    let ok = 0; const bad = [];
+    const exists = db.prepare('SELECT 1 FROM videos WHERE id = ?');
+    db.transaction(() => {
+      for (const row of String(req.body.rows ?? '').split(/\r?\n/).filter((x) => x.trim())) {
+        const m = /^\s*(\d+)\s*\|\s*(.+?)\s*$/.exec(row);
+        if (!m || !exists.get(Number(m[1])) || saveText(Number(m[1]), null, m[2].slice(0, 2000))) bad.push(row.trim().slice(0, 12)); else ok++;
+      }
+    })();
+    go(res, '/admin/descriptions', `Zapisano opisów: ${ok}.${bad.length ? ` Pominięto: ${bad.slice(0, 10).join(', ')}` : ''}`, bad.length > 0);
   });
 
   /* Kategorie */

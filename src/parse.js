@@ -2,7 +2,7 @@ import { XMLParser } from 'fast-xml-parser';
 
 export const FIELDS = {
   external_id: 'ID filmu', title: 'Tytuł', embed: 'Kod embed / adres playera', thumb: 'Miniatura',
-  duration: 'Czas trwania', categories: 'Kategorie', tags: 'Tagi', page_url: 'Adres strony filmu',
+  duration: 'Czas trwania', categories: 'Kategorie', tags: 'Tagi', page_url: 'Adres strony filmu', description: 'Opis',
 };
 
 /** Cudzysłów otwiera pole tylko na jego początku, więc surowy kod iframe w feedzie nie psuje wierszy. */
@@ -107,7 +107,7 @@ export function parseFeed(input, { format = 'auto', separator = 'auto' } = {}) {
 
 const HEADER_HINTS = [
   ['embed', /embed|iframe|player/i], ['thumb', /thumb|image|img|poster|screen|preview/i], ['duration', /dur|length|runtime/i],
-  ['categories', /categor|channel|niche/i], ['tags', /tag|keyword/i], ['title', /title|name/i],
+  ['categories', /categor|channel|niche/i], ['tags', /tag|keyword/i], ['description', /descr/i], ['title', /title|name/i],
   ['external_id', /^(video[ _-]?)?id$|guid/i], ['page_url', /url|link/i],
 ];
 
@@ -185,6 +185,15 @@ export const cleanText = (v) => String(v ?? '').replace(/<[^>]*>/g, ' ')
 
 export const splitList = (v) => [...new Set(cleanText(v).split(/\s*[,;|]\s*/).filter((x) => x && x.length <= 40))].slice(0, 30);
 
+/** TubeCorporate w kolumnie opisu podaje zwykle pełny tytuł, gdy w kolumnie tytułu jest ucięty. */
+export function fullTitle(title, description) {
+  const start = title.replace(/\s*(\.{2,}|\u2026)$/, '');
+  if (start.length >= 10 && description.length > title.length && description.toLowerCase().startsWith(start.toLowerCase())) {
+    return { title: description.length <= 200 ? description : description.slice(0, description.lastIndexOf(' ', 200)), description: '' };
+  }
+  return { title, description: description.length > title.length + 30 && !description.toLowerCase().startsWith(start.toLowerCase()) ? description.slice(0, 2000) : '' };
+}
+
 export function toItem(row, map) {
   const get = (f) => (map[f] === undefined || map[f] === null ? '' : row[map[f]] ?? '');
   const embed = embedUrl(get('embed'));
@@ -192,7 +201,7 @@ export function toItem(row, map) {
   let external = cleanText(get('external_id')).slice(0, 120);
   if (!external && embed) external = (embed.pathname.match(/\d{3,}/g)?.at(-1)) ?? `${embed.host}${embed.pathname}${embed.search}`.slice(0, 300);
   return {
-    external_id: external, title: cleanText(get('title')).slice(0, 200), embed, thumb: thumb?.href ?? null,
+    external_id: external, ...fullTitle(cleanText(get('title')).slice(0, 200), cleanText(get('description'))), embed, thumb: thumb?.href ?? null,
     duration: seconds(get('duration')), categories: splitList(get('categories')), tags: splitList(get('tags')),
   };
 }

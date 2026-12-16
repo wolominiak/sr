@@ -58,6 +58,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS videos_fts USING fts5 (title, tags, content='
   tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS v_ai AFTER INSERT ON videos BEGIN
   INSERT INTO videos_fts (rowid, title, tags) VALUES (new.id, new.title, new.tags); END;
+CREATE TRIGGER IF NOT EXISTS v_au AFTER UPDATE OF title, tags ON videos BEGIN
+  INSERT INTO videos_fts (videos_fts, rowid, title, tags) VALUES ('delete', old.id, old.title, old.tags);
+  INSERT INTO videos_fts (rowid, title, tags) VALUES (new.id, new.title, new.tags); END;
 CREATE TRIGGER IF NOT EXISTS v_ad AFTER DELETE ON videos BEGIN
   INSERT INTO videos_fts (videos_fts, rowid, title, tags) VALUES ('delete', old.id, old.title, old.tags); END;
 `;
@@ -84,7 +87,7 @@ function migrate(db) {
     const has = (t, c) => db.pragma(`table_info(${t})`).some((x) => x.name === c);
     const fresh = !has('videos', 'segment');
     for (const [t, c, type] of [['videos', 'segment', "TEXT NOT NULL DEFAULT 'straight'"], ['videos', 'likes', 'INTEGER NOT NULL DEFAULT 0'],
-      ['videos', 'dislikes', 'INTEGER NOT NULL DEFAULT 0'], ['categories', 'segment', "TEXT NOT NULL DEFAULT 'straight'"], ['categories', 'description', "TEXT NOT NULL DEFAULT ''"]]) {
+      ['videos', 'dislikes', 'INTEGER NOT NULL DEFAULT 0'], ['categories', 'segment', "TEXT NOT NULL DEFAULT 'straight'"], ['videos', 'description', "TEXT NOT NULL DEFAULT ''"], ['categories', 'description', "TEXT NOT NULL DEFAULT ''"]]) {
       if (!has(t, c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${type}`);
     }
     db.exec(`CREATE INDEX IF NOT EXISTS vs_new ON videos (segment, status, published_at DESC, id DESC);
@@ -105,7 +108,7 @@ export function enforceRules(db) {
   const hideCat = db.prepare(`UPDATE videos SET status = 'hidden', status_reason = 'rules'
     WHERE status != 'removed' AND coalesce(status_reason, '') != 'rules' AND id IN (SELECT video_id FROM video_categories WHERE category_id = ?)`);
   const hide = db.prepare("UPDATE videos SET status = 'hidden', status_reason = 'rules' WHERE id = ?");
-  const next = db.prepare("SELECT id, title, tags, status FROM videos WHERE id > ? ORDER BY id LIMIT 20000");
+  const next = db.prepare("SELECT id, title, tags, description, status FROM videos WHERE id > ? ORDER BY id LIMIT 20000");
   let n = 0;
   db.transaction(() => {
     for (const c of db.prepare('SELECT * FROM categories').all()) {
@@ -114,7 +117,7 @@ export function enforceRules(db) {
   }).immediate();
   // Porcjami, żeby duża baza mieściła się w pamięci małego serwera.
   for (let last = 0, rows; (rows = next.all(last)).length; last = rows.at(-1).id) {
-    const bad = rows.filter((v) => (v.status === 'published' || v.status === 'pending') && (hardMatch(v.title) || v.tags.split(', ').some(hardMatch)));
+    const bad = rows.filter((v) => (v.status === 'published' || v.status === 'pending') && (hardMatch(v.title) || (v.description && hardMatch(v.description)) || v.tags.split(', ').some(hardMatch)));
     if (bad.length) db.transaction(() => { for (const v of bad) n += hide.run(v.id).changes; }).immediate();
   }
   if (n) recount(db);

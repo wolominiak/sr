@@ -68,7 +68,7 @@ ${site() && path !== null && html`<link rel="canonical" href="${site() + path}">
 ${s.google_verify && html`<meta name="google-site-verification" content="${s.google_verify}">`}${s.bing_verify && html`<meta name="msvalidate.01" content="${s.bing_verify}">`}
 <meta property="og:site_name" content="${s.site_name}"><meta property="og:title" content="${title ?? `${s.site_name} - ${s.tagline}`}"><meta property="og:description" content="${description ?? s.tagline}">${site() && path !== null && html`<meta property="og:url" content="${site() + path}">`}
 ${site() && s.public === '1' && ld.map(jsonLd)}
-<link rel="icon" href="/static/icon.svg" type="image/svg+xml"><link rel="preload" href="/static/archivo.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="/static/site.css?v=3"><script src="/static/site.js?v=3" defer></script>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml"><link rel="preload" href="/static/archivo.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="/static/site.css?v=4"><script src="/static/site.js?v=4" defer></script>
 ${!locked && !res.locals.bot && raw(s.head_html)}</head>
 <body class="${locked ? 'is-locked' : ''}">
 ${s.public !== '1' && html`<p class="draft">Wersja robocza: stronę widzisz tylko Ty. <a href="/admin">Panel</a></p>`}
@@ -268,13 +268,21 @@ ${list.length ? grid(list, res) : q && html`<p>Nothing matches. Try a shorter wo
     const side = related.slice(0, 7), more = related.slice(7, 25), next = related[0];
     const s = res.locals.bot ? { ...res.locals.s, ad_player: '', ad_side: '' } : res.locals.s, open = res.locals.adult;
     const tags = v.tags.split(', ').filter(Boolean).slice(0, 15);
-    const about = `${v.title}.${v.duration ? ` ${clock(v.duration)} long.` : ''}${cats.length ? ` Categories: ${cats.slice(0, 6).map(label).join(', ')}.` : ''}`;
+    const about = v.description ? short(v.description) : `${v.title}.${v.duration ? ` ${clock(v.duration)} long.` : ''}${cats.length ? ` Categories: ${cats.slice(0, 6).map(label).join(', ')}.` : ''}`;
     const main = cats.find((c) => c.segment === v.segment);
+    const links = cats.slice(0, 4).map((c) => html`<a href="/c/${c.slug}">${label(c)}</a>`);
+    const listed = links.map((l, i) => html`${i > 0 && (i === links.length - 1 ? ' and ' : ', ')}${l}`);
+    const long = v.duration ? (v.duration < 90 ? `${v.duration} seconds` : `${Math.round(v.duration / 60)} minutes`) : null;
+    const added = new Date((v.published_at ?? v.created_at) * 1000).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+    const auto = [html`${long ? `Running time is about ${long}. ` : ''}Added on ${added}${links.length > 0 && html` and filed under ${listed}`}.`,
+      html`Added on ${added}${long && `, this video runs for about ${long}`}.${links.length > 0 && html` You can find more like it in ${listed}.`}`,
+      html`${links.length > 0 && html`Part of our ${listed} ${links.length > 1 ? 'sections' : 'section'}. `}${long && `It runs for about ${long}. `}Added on ${added}.`][v.id % 3];
     layout(req, res, { title: v.title, description: about, ld: [videoLd(site(), v, about), crumbs(site(), [[s.site_name, v.segment === 'straight' ? '/' : `/${v.segment}`], ...(main ? [[label(main), `/c/${main.slug}`]] : []), [v.title, `/v/${v.id}/${v.slug}`]])], path: `/v/${v.id}/${v.slug}`, rail: false, body: html`
 <div class="watch"><article><div class="player">${open && html`<iframe src="${v.embed_url}" title="${v.title}" allow="fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>`}</div>
 <h1>${v.title}</h1><div class="bar"><p class="meta"><span>${num(v.views)} views</span>${v.duration && html`<span>${clock(v.duration)}</span>`}</p>
 <div class="acts">${open && html`<button type="button" data-vote="up" data-id="${v.id}" aria-label="Like">${icon('up')}<span>${num(v.likes)}</span></button><button type="button" data-vote="down" data-id="${v.id}" aria-label="Dislike">${icon('down')}<span>${num(v.dislikes)}</span></button>
 <button type="button" data-fav="${v.id}" aria-pressed="false" aria-label="Add to favorites">${icon('favorites')}<span>Favorite</span></button>`}<a href="/report?v=${v.id}">${icon('flag')}<span>Report</span></a>${next && html`<a class="next" href="/v/${next.id}/${next.slug}" rel="next"><span>Next</span>${icon('next')}</a>`}</div></div>
+${v.description && html`<p class="about">${v.description}</p>`}<p class="about soft">${auto}</p>
 <p class="chips">${cats.map((c) => html`<a href="/c/${c.slug}">${label(c)}</a>`)}${tags.map((t) => html`<a class="tag" href="/search?q=${encodeURIComponent(t)}">${t}</a>`)}</p>
 ${open && s.ad_player && html`<div class="ad">${raw(s.ad_player)}</div>`}</article>
 <aside>${open && s.ad_side && html`<div class="ad">${raw(s.ad_side)}</div>`}${side.length > 0 && html`<h2>Up next</h2>${grid(side, res, 'list')}`}</aside></div>
