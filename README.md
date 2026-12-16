@@ -53,6 +53,13 @@ Serwer z 1 GB RAM potrzebuje pliku swap:
 - "Trending this week" pojawia się, gdy co najmniej 6 filmów ma wyświetlenia z ostatnich 7 dni.
 - Nazwę i hasło zmienisz w Ustawieniach, kolory na początku pliku `public/site.css` (`:root`), znak w `src/icons.js`.
 
+## SEO
+
+- Mapa: `/sitemap.xml`, po 10 000 filmów w pliku, z danymi wideo. Filmy mają dane strukturalne VideoObject.
+- Opis kategorii tworzy się z jej danych. Własny wpiszesz w zakładce Kategorie.
+- Kod Google Search Console i Bing wklejasz w Ustawieniach.
+- Robot Google i Bing, potwierdzony przez DNS, widzi stronę bez pytania o wiek i bez reklam.
+
 ## Zasady treści
 
 - Słowa i kategorie o braku zgody, ukrytej kamerze i niepełnoletności są odrzucane zawsze (`src/rules.js`). Przy każdym starcie te same zasady ukrywają pasujące filmy, które są już w bazie.

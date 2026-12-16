@@ -4,6 +4,7 @@ import { openDb, setSetting, setCategoryStatus, enforceRules, now } from '../src
 import { parseFeed, detectMapping, toItem, embedUrl, seconds } from '../src/parse.js';
 import { runFeed } from '../src/importer.js';
 import { hardMatch } from '../src/rules.js';
+import { isSearchBot, verifyCode } from '../src/seo.js';
 import { createApp } from '../src/app.js';
 
 const line = (id, title, cats, tags = 'one, two, three') => `${id}|${title}|${300 + (id % 90)}|https://cdn.example.com/${id}.jpg|<iframe src="https://play.example.com/embed/${id}/?c=23168" width="640" height="360"></iframe>|${cats}|${tags}`;
@@ -63,6 +64,30 @@ test('{last_id} i obca domena playera', async () => {
   await runFeed(db, id, async (u) => { seen.push(u); return CSV; });
   const r = await runFeed(db, id, async (u) => { seen.push(u); return [line(3001, 'Fresh title', 'Couple'), line(3002, 'Odd host title', 'Couple').replace('play.example.com', 'evil.example.net')].join('\n'); });
   assert.deepEqual(seen, ['https://feeds.example.com/a?id_gt=0', 'https://feeds.example.com/a?id_gt=1005']); assert.equal(r.added, 1); assert.equal(r.invalid, 1);
+});
+test('SEO: dane strukturalne, mapa wideo, opisy, warianty sortowania, weryfikacja', async (t) => {
+  process.env.SITE_URL = 'https://s.example'; t.after(() => delete process.env.SITE_URL);
+  const db = openDb(':memory:'), id = addFeed(db);
+  await runFeed(db, id, async () => [line(1001, 'Tricky </script><b>title</b> & more', 'Couple,Outdoor'), line(1002, 'Plain title', 'Couple,Outdoor')].join('\n'));
+  db.prepare("UPDATE videos SET title = 'Tricky </script> & more' WHERE external_id = '1001'").run();
+  setSetting(db, 'public', '1'); setSetting(db, 'google_verify', verifyCode('<meta name="google-site-verification" content="abc-DEF_1" />'));
+  const srv = createApp(db, { password: 'bardzo-dlugie-haslo' }).listen(0); t.after(() => srv.close());
+  const get = async (p) => (await fetch(`http://127.0.0.1:${srv.address().port}${p}`)).text();
+  const vid = db.prepare("SELECT * FROM videos WHERE external_id = '1001'").get();
+  const page = await get(`/v/${vid.id}/${vid.slug}`);
+  const ld = [...page.matchAll(/<script type="application\/ld\+json">(.*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
+  assert.equal(ld[0]['@type'], 'VideoObject'); assert.equal(ld[0].name, 'Tricky </script> & more'); assert.equal(ld[0].duration, 'PT5M11S'); assert.equal(ld[1]['@type'], 'BreadcrumbList');
+  assert.match(page, /google-site-verification" content="abc-DEF_1"/);
+  const map = await get('/sitemap-0.xml'); assert.match(map, /<video:title>Tricky &lt;\/script&gt; &amp; more</); assert.match(map, /<video:family_friendly>no/);
+  assert.match(await get('/sitemap.xml'), /sitemap-0\.xml/); assert.doesNotMatch(await get('/sitemap.xml'), /sitemap-1\.xml/);
+  const cat = await get('/c/couple'); assert.match(cat, /Browse 2 Couple videos, typically around 5 minutes long/); assert.match(cat, /Related categories/); assert.doesNotMatch(cat, /content="noindex"/);
+  const sorted = await get('/c/couple?sort=popular'); assert.match(sorted, /content="noindex"/); assert.match(sorted, /rel="canonical" href="https:\/\/s\.example\/c\/couple"/);
+});
+test('robot Google jest potwierdzany przez DNS', async () => {
+  const dns = { reverse: async (ip) => [ip === '66.249.66.1' ? 'crawl-66-249-66-1.googlebot.com' : 'fake.googlebot.com.evil.example'], lookup: async () => [{ address: '66.249.66.1' }] };
+  assert.equal(await isSearchBot('Googlebot/2.1', '66.249.66.1', dns), true);
+  assert.equal(await isSearchBot('Googlebot/2.1', '203.0.113.9', dns), false);
+  assert.equal(await isSearchBot('Mozilla/5.0', '66.249.66.1', dns), false);
 });
 test('HTTP: wersja robocza, bramka wieku, zgłoszenie, panel', async (t) => {
   const db = openDb(':memory:'), id = addFeed(db); await runFeed(db, id, async () => CSV);

@@ -70,6 +70,7 @@ export const DEFAULTS = {
   blocked_terms: '',
   contact_email: '',
   min_duration: '0',
+  google_verify: '', bing_verify: '',
   ad_top: '', ad_player: '', ad_side: '', head_html: '',
   page_terms: 'You must be at least 18 years old, and of legal age where you live, to use this website.\n\nVideos are played from third-party players. This website does not store video files.\n\n[UZUPEŁNIJ: operator strony, adres, prawo właściwe]',
   page_privacy: 'This website uses one necessary cookie to remember your age confirmation. Reports you send are stored so that we can handle them.\n\nThird-party players and ads may set their own cookies.\n\n[UZUPEŁNIJ: administrator danych, kontakt, czas przechowywania, sieci reklamowe]',
@@ -83,7 +84,7 @@ function migrate(db) {
     const has = (t, c) => db.pragma(`table_info(${t})`).some((x) => x.name === c);
     const fresh = !has('videos', 'segment');
     for (const [t, c, type] of [['videos', 'segment', "TEXT NOT NULL DEFAULT 'straight'"], ['videos', 'likes', 'INTEGER NOT NULL DEFAULT 0'],
-      ['videos', 'dislikes', 'INTEGER NOT NULL DEFAULT 0'], ['categories', 'segment', "TEXT NOT NULL DEFAULT 'straight'"]]) {
+      ['videos', 'dislikes', 'INTEGER NOT NULL DEFAULT 0'], ['categories', 'segment', "TEXT NOT NULL DEFAULT 'straight'"], ['categories', 'description', "TEXT NOT NULL DEFAULT ''"]]) {
       if (!has(t, c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${type}`);
     }
     db.exec(`CREATE INDEX IF NOT EXISTS vs_new ON videos (segment, status, published_at DESC, id DESC);

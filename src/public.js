@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import geoip from 'geoip-country';
 import { html, raw } from './html.js';
-import { getSettings, now, recount } from './db.js';
+import { getSettings, now } from './db.js';
 import { cookies, limiter } from './auth.js';
 import { norm } from './rules.js';
 import { icon, mark } from './icons.js';
+import { jsonLd, crumbs, videoLd, videoEntry, isSearchBot } from './seo.js';
 
 const PER_PAGE = 36;
 const SORTS = { new: ['Newest', 'v.published_at DESC, v.id DESC'], popular: ['Most viewed', 'v.views DESC, v.id DESC'], long: ['Longest', 'v.duration DESC, v.id DESC'] };
@@ -50,7 +51,7 @@ export function publicRoutes(db, { isAdmin }) {
   const voted = limiter(1, 86400000);
   setInterval(() => { if (views.size) try { flush(); } catch { /* spróbujemy przy następnym razie */ } }, 10000).unref();
 
-  const layout = (req, res, { title, description, body, current = '', path = null, noindex = false, gate = true, rail = true }) => {
+  const layout = (req, res, { title, description, body, current = '', path = null, noindex = false, gate = true, rail = true, ld = [] }) => {
     const s = res.locals.s, seg = res.locals.seg;
     const locked = gate && !res.locals.adult;
     const cats = rail ? db.prepare("SELECT * FROM categories WHERE status = 'active' AND video_count > 0 AND segment = ? ORDER BY video_count DESC, name LIMIT 22").all(seg) : [];
@@ -63,8 +64,11 @@ export function publicRoutes(db, { isAdmin }) {
 <meta name="theme-color" content="#08171d">
 ${(noindex || s.public !== '1') && html`<meta name="robots" content="noindex">`}
 ${site() && path !== null && html`<link rel="canonical" href="${site() + path}">`}
-<link rel="icon" href="/static/icon.svg" type="image/svg+xml"><link rel="preload" href="/static/archivo.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="/static/site.css?v=2"><script src="/static/site.js?v=2" defer></script>
-${!locked && raw(s.head_html)}</head>
+${s.google_verify && html`<meta name="google-site-verification" content="${s.google_verify}">`}${s.bing_verify && html`<meta name="msvalidate.01" content="${s.bing_verify}">`}
+<meta property="og:site_name" content="${s.site_name}"><meta property="og:title" content="${title ?? `${s.site_name} - ${s.tagline}`}"><meta property="og:description" content="${description ?? s.tagline}">${site() && path !== null && html`<meta property="og:url" content="${site() + path}">`}
+${site() && s.public === '1' && ld.map(jsonLd)}
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml"><link rel="preload" href="/static/archivo.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="/static/site.css?v=3"><script src="/static/site.js?v=3" defer></script>
+${!locked && !res.locals.bot && raw(s.head_html)}</head>
 <body class="${locked ? 'is-locked' : ''}">
 ${s.public !== '1' && html`<p class="draft">Wersja robocza: stronę widzisz tylko Ty. <a href="/admin">Panel</a></p>`}
 <div class="page" ${locked && raw('inert')}>
@@ -76,7 +80,7 @@ ${s.public !== '1' && html`<p class="draft">Wersja robocza: stronę widzisz tylk
 <a href="/" class="${current === 'home' ? 'on' : ''}">Home</a><a href="/videos" class="${current === 'videos' ? 'on' : ''}">All videos</a><h2>Categories</h2>
 ${cats.map((c) => html`<a href="/c/${c.slug}" class="${current === c.slug ? 'on' : ''}"><span>${label(c)}</span><small>${num(c.video_count)}</small></a>`)}
 <a href="/categories" class="${current === 'categories' ? 'on' : ''}">All categories</a></nav>`}
-<main>${!locked && s.ad_top && html`<div class="ad">${raw(s.ad_top)}</div>`}${body}</main></div>
+<main>${!locked && !res.locals.bot && s.ad_top && html`<div class="ad">${raw(s.ad_top)}</div>`}${body}</main></div>
 <footer><div><p class="foot-name">${mark}<span>${s.site_name}</span></p><p>Everyone shown must be 18 or older. Something wrong? <a href="/report">Report it</a> and we hide the video while we check.</p></div>
 <nav aria-label="Legal"><a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/records">Age and consent records</a><a href="/report">Content removal</a></nav></footer>
 <nav class="dock" aria-label="Main">${tab('/', 'home', 'Home')}${tab('/categories', 'categories', 'Categories')}${tab('/search', 'search', 'Search')}${tab('/favorites', 'favorites', 'Favorites')}</nav></div>
@@ -114,9 +118,24 @@ ${page < pages && html`<a href="${link(req, { page: page + 1 })}" rel="next">Nex
   const sorter = (req, sort) => html`<nav class="sort" aria-label="Sort">${Object.entries(SORTS).map(([k, [label]]) => html`<a href="${link(req, { sort: k === 'new' ? null : k, page: null })}" class="${k === sort ? 'on' : ''}">${label}</a>`)}</nav>`;
   const pageNo = (req) => Math.min(Math.max(1, parseInt(req.query.page, 10) || 1), 1000);
   const sortOf = (req) => (Object.hasOwn(SORTS, String(req.query.sort)) ? req.query.sort : 'new');
+  const paged = (title, page) => (page > 1 ? `${title}, page ${page}` : title);
+  const base = (req, page) => req.path + (page > 1 ? `?page=${page}` : '');
+  /** Opis kategorii z jej własnych danych, liczony z ostatnich 400 filmów i trzymany godzinę. */
+  const facts = new Map();
+  const aboutCategory = (cat) => {
+    const hit = facts.get(cat.id);
+    if (hit && hit.until > now()) return hit;
+    const ids = db.prepare("SELECT v.id, v.duration FROM video_categories vc JOIN videos v ON v.id = vc.video_id WHERE vc.category_id = ? AND v.status = 'published' ORDER BY vc.video_id DESC LIMIT 400").all(cat.id);
+    const near = ids.length ? db.prepare(`SELECT c.*, count(*) shared FROM video_categories vc JOIN categories c ON c.id = vc.category_id
+      WHERE vc.video_id IN (${ids.map(() => '?').join(',')}) AND c.id != ? AND c.status = 'active' AND c.video_count > 0 AND c.segment = ? GROUP BY c.id ORDER BY shared * 1.0 / sqrt(c.video_count) DESC LIMIT 8`).all(...ids.map((x) => x.id), cat.id, cat.segment) : [];
+    const times = ids.map((x) => x.duration).filter(Boolean).sort((a, b) => a - b);
+    const out = { near, minutes: times.length ? Math.max(1, Math.round(times[times.length >> 1] / 60)) : null, until: now() + 3600 };
+    facts.set(cat.id, out);
+    return out;
+  };
   const missing = (req, res, code = 404) => { res.status(code); layout(req, res, { title: 'Not found', noindex: true, body: html`<h1>This page is not available</h1><p>The video may have been removed. <a href="/">Browse all videos</a></p>` }); };
 
-  r.use((req, res, next) => {
+  r.use(async (req, res, next) => {
     const s = res.locals.s = getSettings(db);
     const c = cookies(req);
     res.locals.adult = c.age === '1';
@@ -134,6 +153,8 @@ ${page < pages && html`<a href="${link(req, { page: page + 1 })}" rel="next">Nex
     if (country(req).some((x) => blocked.includes(x))) {
       return res.status(451).send(String(html`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${s.site_name}</title><link rel="stylesheet" href="/static/site.css"><body><div class="plain"><h1>Not available in your country</h1><p>Local law requires age verification that this website does not offer.</p><p><a href="/report">Report content</a></p></div></body></html>`));
     }
+    // Google prosi, żeby potwierdzony robot widział stronę bez pytania o wiek. Reklam i wyświetleń mu nie liczymy.
+    if (!res.locals.adult && await isSearchBot(req.headers['user-agent'], clientIp(req))) res.locals.adult = res.locals.bot = true;
     next();
   });
 
@@ -158,7 +179,7 @@ ${page < pages && html`<a href="${link(req, { page: page + 1 })}" rel="next">Nex
     const cats = withThumbs(db.prepare("SELECT * FROM categories WHERE status = 'active' AND segment = ? AND video_count > 0 ORDER BY video_count DESC, name LIMIT 12").all(seg));
     const fresh = top(SORTS.new[1], trending.length >= 6 ? 18 : 24);
     const title = seg === 'straight' ? null : `${SEGMENTS[seg]} videos`;
-    layout(req, res, { title, current: 'home', path, body: html`<h1 class="sr">${res.locals.s.site_name}: ${title ?? 'videos'}</h1>
+    layout(req, res, { title, current: 'home', path, ld: path === '/' ? [{ '@context': 'https://schema.org', '@type': 'WebSite', name: res.locals.s.site_name, url: `${site()}/` }] : [], body: html`<h1 class="sr">${res.locals.s.site_name}: ${title ?? 'videos'}</h1>
 ${!fresh.length && html`<p>No videos in this section yet.</p>`}
 ${trending.length >= 6 && section('Trending this week', '/videos?sort=popular', grid(trending, res))}
 ${fresh.length > 0 && section('New videos', '/videos', grid(fresh, res))}
@@ -170,7 +191,7 @@ ${fresh.length >= 24 - 6 && section('Full length', '/videos?sort=long', grid(top
     const page = pageNo(req), sort = sortOf(req), seg = res.locals.seg;
     const total = db.prepare("SELECT count(*) n FROM videos WHERE segment = ? AND status = 'published'").get(seg).n;
     const list = db.prepare(`SELECT * FROM videos v WHERE segment = ? AND status = 'published' ORDER BY ${SORTS[sort][1]} LIMIT ? OFFSET ?`).all(seg, PER_PAGE, (page - 1) * PER_PAGE);
-    layout(req, res, { title: 'All videos', current: 'videos', path: link(req, {}), body: html`<div class="head"><h1>All videos</h1>${sorter(req, sort)}</div>${list.length ? grid(list, res) : html`<p>No videos yet.</p>`}${pager(req, page, total)}` });
+    layout(req, res, { title: paged(seg === 'straight' ? 'All videos' : `All ${SEGMENTS[seg]} videos`, page), current: 'videos', path: base(req, page), noindex: sort !== 'new', body: html`<div class="head"><h1>All videos</h1>${sorter(req, sort)}</div>${list.length ? grid(list, res) : html`<p>No videos yet.</p>`}${pager(req, page, total)}` });
   });
 
   r.get('/c/:slug', (req, res) => {
@@ -180,8 +201,11 @@ ${fresh.length >= 24 - 6 && section('Full length', '/videos?sort=long', grid(top
     const name = cat.segment === 'straight' ? cat.name : `${SEGMENTS[cat.segment]} ${label(cat)}`.replace(/^(\w+) \1$/i, '$1');
     const page = pageNo(req), sort = sortOf(req);
     const list = db.prepare(`SELECT v.* FROM video_categories vc JOIN videos v ON v.id = vc.video_id WHERE vc.category_id = ? AND v.status = 'published' ORDER BY ${SORTS[sort][1]} LIMIT ? OFFSET ?`).all(cat.id, PER_PAGE, (page - 1) * PER_PAGE);
-    layout(req, res, { title: `${name} videos`, description: `${num(cat.video_count)} ${name} videos on ${res.locals.s.site_name}.`, current: cat.slug, path: link(req, {}), noindex: !list.length,
-      body: html`<div class="head"><h1>${name} <small>${num(cat.video_count)}</small></h1>${sorter(req, sort)}</div>${list.length ? grid(list, res) : html`<p>No videos in this category yet.</p>`}${pager(req, page, cat.video_count)}` });
+    const about = aboutCategory(cat);
+    const intro = cat.description || `Browse ${num(cat.video_count)} ${name} videos${about.minutes ? `, typically around ${about.minutes} minutes long` : ''}.${about.near.length > 2 ? ` Often found together with ${about.near.slice(0, 3).map(label).join(', ')}.` : ''}`;
+    layout(req, res, { title: paged(`${name} videos`, page), description: paged(intro, page).slice(0, 300), current: cat.slug, path: base(req, page), noindex: !list.length || sort !== 'new',
+      ld: [crumbs(site(), [[res.locals.s.site_name, cat.segment === 'straight' ? '/' : `/${cat.segment}`], ['Categories', '/categories'], [name, `/c/${cat.slug}`]])],
+      body: html`<div class="head"><h1>${name} <small>${num(cat.video_count)}</small></h1>${sorter(req, sort)}</div>${page === 1 && html`<p class="intro">${intro}</p>`}${list.length ? grid(list, res) : html`<p>No videos in this category yet.</p>`}${pager(req, page, cat.video_count)}${about.near.length > 0 && html`<h2 class="gap">Related categories</h2><p class="chips">${about.near.map((c) => html`<a href="/c/${c.slug}">${label(c)}</a>`)}</p>`}` });
   });
 
   r.get('/categories', (req, res) => {
@@ -229,7 +253,7 @@ ${list.length ? grid(list, res) : q && html`<p>Nothing matches. Try a shorter wo
     if (!v || v.status !== 'published') return missing(req, res, v?.status === 'removed' ? 410 : 404);
     if (req.params.slug !== v.slug) return res.redirect(301, `/v/${v.id}/${v.slug}`);
     res.locals.seg = v.segment;
-    if (res.locals.adult) views.set(v.id, (views.get(v.id) ?? 0) + 1);
+    if (res.locals.adult && !res.locals.bot) views.set(v.id, (views.get(v.id) ?? 0) + 1);
     const cats = db.prepare("SELECT c.* FROM video_categories vc JOIN categories c ON c.id = vc.category_id WHERE vc.video_id = ? AND c.status = 'active' ORDER BY c.video_count").all(v.id);
     // Podobne: najwięcej wspólnych kategorii wśród najbliższych filmów z trzech najrzadszych kategorii.
     const pool = new Map();
@@ -238,9 +262,11 @@ ${list.length ? grid(list, res) : q && html`<p>Nothing matches. Try a shorter wo
     let related = best.length ? db.prepare(`SELECT * FROM videos WHERE status = 'published' AND segment = ? AND id IN (${best.map(() => '?').join(',')})`).all(v.segment, ...best).sort((a, b) => best.indexOf(a.id) - best.indexOf(b.id)) : [];
     if (related.length < 8) related = related.concat(db.prepare("SELECT * FROM videos WHERE status = 'published' AND segment = ? AND id != ? ORDER BY published_at DESC, id DESC LIMIT 20").all(v.segment, v.id).filter((x) => !related.some((y) => y.id === x.id)));
     const side = related.slice(0, 7), more = related.slice(7, 25), next = related[0];
-    const s = res.locals.s, open = res.locals.adult;
+    const s = res.locals.bot ? { ...res.locals.s, ad_player: '', ad_side: '' } : res.locals.s, open = res.locals.adult;
     const tags = v.tags.split(', ').filter(Boolean).slice(0, 15);
-    layout(req, res, { title: v.title, description: `${v.title}${cats.length ? `. ${cats.slice(0, 6).map(label).join(', ')}` : ''}.`, path: `/v/${v.id}/${v.slug}`, rail: false, body: html`
+    const about = `${v.title}.${v.duration ? ` ${clock(v.duration)} long.` : ''}${cats.length ? ` Categories: ${cats.slice(0, 6).map(label).join(', ')}.` : ''}`;
+    const main = cats.find((c) => c.segment === v.segment);
+    layout(req, res, { title: v.title, description: about, ld: [videoLd(site(), v, about), crumbs(site(), [[s.site_name, v.segment === 'straight' ? '/' : `/${v.segment}`], ...(main ? [[label(main), `/c/${main.slug}`]] : []), [v.title, `/v/${v.id}/${v.slug}`]])], path: `/v/${v.id}/${v.slug}`, rail: false, body: html`
 <div class="watch"><article><div class="player">${open && html`<iframe src="${v.embed_url}" title="${v.title}" allow="fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>`}</div>
 <h1>${v.title}</h1><div class="bar"><p class="meta"><span>${num(v.views)} views</span>${v.duration && html`<span>${clock(v.duration)}</span>`}</p>
 <div class="acts">${open && html`<button type="button" data-vote="up" data-id="${v.id}" aria-label="Like">${icon('up')}<span>${num(v.likes)}</span></button><button type="button" data-vote="down" data-id="${v.id}" aria-label="Dislike">${icon('down')}<span>${num(v.dislikes)}</span></button>
@@ -274,7 +300,11 @@ ${res.locals.s.contact_email && html`<p>You can also write to <a href="mailto:${
     db.prepare('INSERT INTO reports (video_id, url, reason, details, email, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(v ? id : null, String(b.url ?? '').slice(0, 300), b.reason, String(b.details ?? '').slice(0, 2000), String(b.email ?? '').slice(0, 200), now());
     const hide = v && b.reason !== 'broken';
-    if (hide && ['published', 'pending'].includes(v.status)) { db.prepare("UPDATE videos SET status = 'hidden', status_reason = 'report' WHERE id = ?").run(id); recount(db); }
+    if (hide && ['published', 'pending'].includes(v.status)) {
+      db.prepare("UPDATE videos SET status = 'hidden', status_reason = 'report' WHERE id = ?").run(id);
+      // Pełne przeliczenie przy milionie filmów trwa kilkanaście sekund, tu wystarczy odjąć jeden.
+      if (v.status === 'published') db.prepare('UPDATE categories SET video_count = max(0, video_count - 1) WHERE id IN (SELECT category_id FROM video_categories WHERE video_id = ?)').run(id);
+    }
     res.redirect(303, `/report?sent=${hide ? 2 : 1}`);
   });
 
@@ -283,16 +313,24 @@ ${res.locals.s.contact_email && html`<p>You can also write to <a href="mailto:${
   }
 
   r.get('/robots.txt', (req, res) => res.type('text').send(res.locals.s.public === '1' ? `User-agent: *\nDisallow: /admin\nDisallow: /search\nDisallow: /report\n${site() ? `Sitemap: ${site()}/sitemap.xml\n` : ''}` : 'User-agent: *\nDisallow: /\n'));
+  const PART = 10000;
+  const xml = (res, body) => res.set('Cache-Control', 'public, max-age=3600').type('xml').send(`<?xml version="1.0" encoding="UTF-8"?>${body}`);
   r.get('/sitemap.xml', (req, res) => {
-    const n = db.prepare("SELECT coalesce(max(id), 0) n FROM videos WHERE status = 'published'").get().n;
-    const parts = ['categories', ...Array.from({ length: Math.ceil(n / 20000) }, (_, i) => i)];
-    res.type('xml').send(`<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${parts.map((p) => `<sitemap><loc>${site()}/sitemap-${p}.xml</loc></sitemap>`).join('')}</sitemapindex>`);
+    const n = db.prepare('SELECT coalesce(max(id), 0) n FROM videos').get().n;
+    const any = db.prepare("SELECT 1 FROM videos WHERE id > ? AND id <= ? AND status = 'published' LIMIT 1");
+    const parts = ['categories', ...Array.from({ length: Math.ceil(n / PART) }, (_, i) => i).filter((i) => any.get(i * PART, (i + 1) * PART))];
+    xml(res, `<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${parts.map((p) => `<sitemap><loc>${site()}/sitemap-${p}.xml</loc></sitemap>`).join('')}</sitemapindex>`);
   });
   r.get('/sitemap-:part.xml', (req, res) => {
     const p = req.params.part;
-    const urls = p === 'categories' ? ['/', '/gay', '/trans', '/videos', '/categories', ...db.prepare("SELECT slug FROM categories WHERE status = 'active' AND video_count > 0").all().map((c) => `/c/${c.slug}`)]
-      : db.prepare("SELECT id, slug FROM videos WHERE status = 'published' AND id > ? AND id <= ?").all((Number(p) || 0) * 20000, ((Number(p) || 0) + 1) * 20000).map((v) => `/v/${v.id}/${v.slug}`);
-    res.type('xml').send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.map((u) => `<url><loc>${site()}${u}</loc></url>`).join('')}</urlset>`);
+    if (p === 'categories') {
+      const urls = ['/', '/gay', '/trans', '/videos', '/categories', ...db.prepare("SELECT slug FROM categories WHERE status = 'active' AND video_count > 0").all().map((c) => `/c/${c.slug}`)];
+      return xml(res, `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.map((u) => `<url><loc>${site()}${u}</loc></url>`).join('')}</urlset>`);
+    }
+    if (!/^\d{1,6}$/.test(p)) return missing(req, res);
+    const list = db.prepare("SELECT * FROM videos WHERE id > ? AND id <= ? AND status = 'published'").all(p * PART, (Number(p) + 1) * PART);
+    if (!list.length) return missing(req, res);
+    xml(res, `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">${list.map((v) => videoEntry(site(), v)).join('')}</urlset>`);
   });
   r.use((req, res) => missing(req, res));
   return r;

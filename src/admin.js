@@ -4,6 +4,7 @@ import { getSettings, setSetting, setCategoryStatus, recount, now } from './db.j
 import { cookies, limiter } from './auth.js';
 import { previewFeed, sourceKey, registerCategories } from './importer.js';
 import { FIELDS } from './parse.js';
+import { verifyCode } from './seo.js';
 import { REASONS, clock, clientIp, country } from './public.js';
 
 const STATUS = { published: 'Opublikowane', pending: 'Do akceptacji', hidden: 'Ukryte', removed: 'Usunięte' };
@@ -191,7 +192,7 @@ ${!list.length ? html`<p>Brak filmów w tym widoku.</p>` : html`<form method="po
   /* Kategorie */
   r.get('/categories', (req, res) => {
     const list = db.prepare("SELECT * FROM categories ORDER BY status = 'active', name COLLATE NOCASE").all();
-    const row = (c) => html`<tr><td><form method="post" action="/admin/categories/${c.id}" class="inline">${csrf(res)}<input name="name" value="${c.name}" aria-label="Nazwa kategorii" maxlength="60"><button>Zmień nazwę</button></form></td><td class="r">${n(c.video_count)}</td><td class="r">${n(c.rejected_count)}</td><td class="actions">${c.locked ? html`<small>zablokowana na stałe</small>` : c.status === 'blocked' ? btn(res, `/admin/categories/${c.id}`, 'Odblokuj', '', `Odblokować "${c.name}"? Potwierdzasz, że masz dokumenty na wiek i zgodę osób w tych nagraniach.`, { status: 'active' }) : btn(res, `/admin/categories/${c.id}`, 'Zablokuj', '', `Zablokować "${c.name}"? Jej filmy znikną ze strony.`, { status: 'blocked' })}</td></tr>`;
+    const row = (c) => html`<tr><td><form method="post" action="/admin/categories/${c.id}" class="inline">${csrf(res)}<input name="name" value="${c.name}" aria-label="Nazwa kategorii" maxlength="60"><textarea name="description" rows="1" maxlength="1000" aria-label="Opis kategorii" placeholder="Opis po angielsku. Pusty: tworzy się sam">${c.description}</textarea><button>Zapisz</button></form></td><td class="r">${n(c.video_count)}</td><td class="r">${n(c.rejected_count)}</td><td class="actions">${c.locked ? html`<small>zablokowana na stałe</small>` : c.status === 'blocked' ? btn(res, `/admin/categories/${c.id}`, 'Odblokuj', '', `Odblokować "${c.name}"? Potwierdzasz, że masz dokumenty na wiek i zgodę osób w tych nagraniach.`, { status: 'active' }) : btn(res, `/admin/categories/${c.id}`, 'Zablokuj', '', `Zablokować "${c.name}"? Jej filmy znikną ze strony.`, { status: 'blocked' })}</td></tr>`;
     const table = (rows) => html`<div class="scroll"><table><thead><tr><th>Nazwa</th><th class="r">Filmy na stronie</th><th class="r">Odrzucone przy imporcie</th><th></th></tr></thead><tbody>${rows.map(row)}</tbody></table></div>`;
     const blocked = list.filter((c) => c.status === 'blocked'), active = list.filter((c) => c.status === 'active');
     page(req, res, 'Kategorie', !list.length ? html`<p>Kategorie pojawią się po pierwszym imporcie.</p>` : html`<h2>Zablokowane (${blocked.length})</h2><p class="hint">Kategorie o podwyższonym ryzyku są blokowane na start. Odblokuj te, na które masz dokumenty. Filmy wrócą do akceptacji, a feedy pobiorą się od nowa.</p>${blocked.length > 0 && table(blocked)}<h2>Aktywne (${active.length})</h2>${table(active)}`);
@@ -200,7 +201,7 @@ ${!list.length ? html`<p>Brak filmów w tym widoku.</p>` : html`<form method="po
     const id = Number(req.params.id);
     if (req.body.status) { const ok = setCategoryStatus(db, id, req.body.status === 'active' ? 'active' : 'blocked'); tick(); return go(res, '/admin/categories', ok ? 'Zapisano.' : 'Tej kategorii nie można odblokować.', !ok); }
     const name = String(req.body.name ?? '').trim().slice(0, 60);
-    if (name) db.prepare('UPDATE categories SET name = ? WHERE id = ?').run(name, id);
+    if (name) db.prepare('UPDATE categories SET name = ?, description = ? WHERE id = ?').run(name, String(req.body.description ?? '').trim().slice(0, 1000), id);
     go(res, '/admin/categories', 'Zapisano.');
   });
 
@@ -225,7 +226,7 @@ ${!list.length ? html`<p>Brak filmów w tym widoku.</p>` : html`<form method="po
   });
 
   /* Ustawienia */
-  const TEXTS = ['site_name', 'tagline', 'contact_email', 'blocked_countries', 'min_duration', 'blocked_terms', 'head_html', 'ad_top', 'ad_player', 'ad_side', 'page_terms', 'page_privacy', 'page_records'];
+  const TEXTS = ['site_name', 'tagline', 'contact_email', 'blocked_countries', 'min_duration', 'blocked_terms', 'google_verify', 'bing_verify', 'head_html', 'ad_top', 'ad_player', 'ad_side', 'page_terms', 'page_privacy', 'page_records'];
   r.get('/settings', (req, res) => {
     const s = getSettings(db);
     const inp = (k, l, hint, type = 'text') => html`<label>${l}<input type="${type}" name="${k}" value="${s[k]}"></label>${hint && html`<p class="hint">${hint}</p>`}`;
@@ -233,9 +234,10 @@ ${!list.length ? html`<p>Brak filmów w tym widoku.</p>` : html`<form method="po
     page(req, res, 'Ustawienia', html`<form method="post" action="/admin/settings" class="form">${csrf(res)}
 <section class="panel"><h2>Strona</h2>${inp('site_name', 'Nazwa')}${inp('tagline', 'Hasło')}${inp('contact_email', 'E-mail do zgłoszeń', '', 'email')}</section>
 <section class="panel"><h2>Dostęp i filtry</h2>${inp('blocked_countries', 'Zablokowane kraje', 'Kody po przecinku, np. GB, FR. Przez Cloudflare działają też stany USA, np. US-TX. Domyślna lista to kraje, które wymagają weryfikacji wieku. Uzgodnij ją z prawnikiem.')}${inp('min_duration', 'Minimalna długość filmu w sekundach', '0 wyłącza filtr.', 'number')}${area('blocked_terms', 'Dodatkowe zakazane słowa', 3, 'Po przecinku lub w osobnych wierszach. Działają w tytule, tagach i kategoriach przy imporcie. Słowa o braku zgody, ukrytej kamerze i niepełnoletności są blokowane zawsze.')}</section>
+<section class="panel"><h2>Wyszukiwarki</h2>${inp('google_verify', 'Kod Google Search Console', 'Wybierz tam metodę "Tag HTML" i wklej cały znacznik albo sam kod.')}${inp('bing_verify', 'Kod Bing Webmaster Tools')}</section>
 <section class="panel"><h2>Reklamy</h2><p class="hint">Wklej kod z sieci reklamowej. Pojawi się dopiero po potwierdzeniu wieku.</p>${area('ad_top', 'Nad listą filmów', 3)}${area('ad_player', 'Pod playerem', 3)}${area('ad_side', 'Obok playera', 3)}${area('head_html', 'Kod w sekcji head (np. popunder, statystyki)', 3)}</section>
 <section class="panel" id="pages"><h2>Strony prawne</h2>${area('page_terms', 'Terms', 8)}${area('page_privacy', 'Privacy', 8)}${area('page_records', 'Age and consent records', 6)}</section><button class="main">Zapisz ustawienia</button></form>`);
   });
-  r.post('/settings', (req, res) => { db.transaction(() => { for (const k of TEXTS) if (typeof req.body[k] === 'string') setSetting(db, k, req.body[k].replace(/\r\n/g, '\n').trim()); })(); go(res, '/admin/settings', 'Zapisano ustawienia.'); });
+  r.post('/settings', (req, res) => { db.transaction(() => { for (const k of TEXTS) if (typeof req.body[k] === 'string') setSetting(db, k, k.endsWith('_verify') ? verifyCode(req.body[k]) : req.body[k].replace(/\r\n/g, '\n').trim()); })(); go(res, '/admin/settings', 'Zapisano ustawienia.'); });
   return r;
 }
