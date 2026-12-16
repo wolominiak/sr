@@ -1,0 +1,26 @@
+services:
+  portal:
+    build: .
+    restart: unless-stopped
+    environment:
+      SITE_URL: ${SITE_URL}
+      SITE_NAME: ${SITE_NAME:-SpyReels}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      CLOUDFLARE: ${CLOUDFLARE:-0}
+      TRUST_PROXY: "1"
+      TZ: Atlantic/Reykjavik
+    volumes:
+      - dane:/app/data
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [portal]
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+volumes:
+  dane:
+  caddy:

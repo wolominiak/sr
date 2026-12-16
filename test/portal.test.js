@@ -1,0 +1,95 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb, setSetting, setCategoryStatus, now } from '../src/db.js';
+import { parseFeed, detectMapping, toItem, embedUrl, seconds } from '../src/parse.js';
+import { runFeed } from '../src/importer.js';
+import { hardMatch } from '../src/rules.js';
+import { createApp } from '../src/app.js';
+
+const line = (id, title, cats, tags = 'one, two, three') => `${id}|${title}|${300 + (id % 90)}|https://cdn.example.com/${id}.jpg|<iframe src="https://play.example.com/embed/${id}/?c=23168" width="640" height="360"></iframe>|${cats}|${tags}`;
+const CSV = [line(1001, 'First sample title', 'Outdoor,Couple'), line(1002, 'Second one, with comma', 'Couple'), line(1003, 'Third "quoted" title', 'Changing Room,Couple'), line(1004, 'Fourth title here', 'Amateur'), line(1005, 'Hidden camera clip', 'Couple')].join('\n');
+const addFeed = (db, x = {}) => { const f = { url: 'https://feeds.example.com/a', kind: 'active', publish_mode: 'auto', ...x }; return db.prepare("INSERT INTO feeds (name, url, kind, source_key, publish_mode, created_at) VALUES ('t', ?, ?, 'feeds.example.com', ?, ?)").run(f.url, f.kind, f.publish_mode, now()).lastInsertRowid; };
+const count = (db, s) => db.prepare('SELECT count(*) n FROM videos WHERE status = ?').get(s).n;
+
+test('CSV bez nagłówka: separator i kolumny rozpoznane same', () => {
+  const p = parseFeed(CSV);
+  assert.equal(p.separator, '|');
+  const it = toItem(p.rows[1], detectMapping(p));
+  assert.equal(it.external_id, '1002'); assert.equal(it.title, 'Second one, with comma');
+  assert.equal(it.embed.href, 'https://play.example.com/embed/1002/?c=23168');
+  assert.equal(it.thumb, 'https://cdn.example.com/1002.jpg'); assert.equal(it.duration, 312);
+  assert.deepEqual(it.categories, ['Couple']); assert.deepEqual(it.tags, ['one', 'two', 'three']);
+});
+test('CSV z nagłówkiem i cudzysłowami', () => {
+  const p = parseFeed('id,title,embed_code,categories,duration\n7,"A, b ""c""","<iframe src=""//p.example.com/embed/7""></iframe>","X;Y",10:05\n8,D,"<iframe src=\'https://p.example.com/embed/8\'></iframe>",X,1:00:00');
+  const it = p.rows.map((r) => toItem(r, detectMapping(p)));
+  assert.equal(it[0].title, 'A, b "c"'); assert.equal(it[0].embed.href, 'https://p.example.com/embed/7'); assert.deepEqual(it[0].categories, ['X', 'Y']);
+  assert.equal(it[0].duration, 605); assert.equal(it[1].duration, 3600);
+});
+test('JSON i XML', () => {
+  const j = parseFeed(JSON.stringify({ ok: 1, videos: [{ id: 5, title: 'J', embed_url: 'https://p.example.com/embed/5', categories: [{ name: 'Aa' }, { name: 'Bb' }] }] }));
+  assert.deepEqual(toItem(j.rows[0], detectMapping(j)).categories, ['Aa', 'Bb']);
+  const x = parseFeed('<?xml version="1.0"?><videos><video><id>9</id><title>X &amp; Y</title><embed>https://p.example.com/embed/9</embed><category>Aa</category><category>Cc</category></video></videos>');
+  const it = toItem(x.rows[0], detectMapping(x));
+  assert.equal(it.title, 'X & Y'); assert.deepEqual(it.categories, ['Aa', 'Cc']);
+});
+test('strona logowania zamiast feedu daje czytelny błąd', () => assert.throws(() => parseFeed('<!DOCTYPE html><html></html>'), /HTML/));
+test('adresy playera i czas', () => {
+  assert.equal(embedUrl('javascript:alert(1)'), null); assert.equal(embedUrl('http://a.example/e').href, 'https://a.example/e');
+  assert.equal(seconds('12m 5s'), 725); assert.equal(seconds(''), null);
+});
+test('twarde zasady', () => {
+  for (const t of ['Hidden-Camera video', 'she is 17 years old', 'Voyeur', '16yo']) assert.ok(hardMatch(t), t);
+  for (const t of ['Kidnap of hearts', '18 years old', 'A 45 year old couple', 'Minority report']) assert.equal(hardMatch(t), null, t);
+});
+test('import: kategorie, blokady, powtórka, usunięte', async () => {
+  const db = openDb(':memory:'), id = addFeed(db);
+  let r = await runFeed(db, id, async () => CSV);
+  assert.equal(r.status, 'ok', r.message); assert.equal(r.added, 2); assert.equal(r.rejected, 3);
+  const cats = Object.fromEntries(db.prepare('SELECT * FROM categories').all().map((c) => [c.slug, c]));
+  assert.equal(cats.couple.video_count, 2); assert.equal(cats['changing-room'].locked, 1); assert.equal(cats.amateur.status, 'blocked'); assert.equal(cats.amateur.locked, 0);
+  r = await runFeed(db, id, async () => CSV); assert.equal(r.added, 0); assert.equal(r.duplicates, 2);
+  assert.equal(setCategoryStatus(db, cats['changing-room'].id, 'active'), false);
+  setCategoryStatus(db, cats.amateur.id, 'active');
+  r = await runFeed(db, id, async () => CSV); assert.equal(r.added, 1);
+  const del = addFeed(db, { kind: 'deleted', url: 'https://feeds.example.com/d' });
+  r = await runFeed(db, del, async () => '1001\n2000'); assert.equal(r.removed, 1, r.message);
+  r = await runFeed(db, id, async () => [CSV, line(2000, 'Known deleted', 'Couple')].join('\n')); assert.equal(r.added, 0);
+  setCategoryStatus(db, cats.couple.id, 'blocked'); assert.equal(count(db, 'hidden'), 1);
+  setCategoryStatus(db, cats.couple.id, 'active'); assert.equal(count(db, 'pending'), 1);
+});
+test('{last_id} i obca domena playera', async () => {
+  const db = openDb(':memory:'), id = addFeed(db, { url: 'https://feeds.example.com/a?id_gt={last_id}' }), seen = [];
+  await runFeed(db, id, async (u) => { seen.push(u); return CSV; });
+  const r = await runFeed(db, id, async (u) => { seen.push(u); return [line(3001, 'Fresh title', 'Couple'), line(3002, 'Odd host title', 'Couple').replace('play.example.com', 'evil.example.net')].join('\n'); });
+  assert.deepEqual(seen, ['https://feeds.example.com/a?id_gt=0', 'https://feeds.example.com/a?id_gt=1005']); assert.equal(r.added, 1); assert.equal(r.invalid, 1);
+});
+test('HTTP: wersja robocza, bramka wieku, zgłoszenie, panel', async (t) => {
+  const db = openDb(':memory:'), id = addFeed(db); await runFeed(db, id, async () => CSV);
+  const srv = createApp(db, { password: 'bardzo-dlugie-haslo' }).listen(0); t.after(() => srv.close());
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const get = (p, cookie = '') => fetch(base + p, { headers: { cookie }, redirect: 'manual' });
+  const post = (p, data, cookie = '') => fetch(base + p, { method: 'POST', headers: { cookie }, body: new URLSearchParams(data), redirect: 'manual' });
+  assert.equal((await get('/')).status, 503);
+  assert.equal((await get('/admin')).headers.get('location'), '/admin/login');
+  setSetting(db, 'public', '1');
+  let html = await (await get('/v/1/first-sample-title')).text();
+  assert.match(html, /Adults only/); assert.doesNotMatch(html, /<iframe|cdn\.example/);
+  html = await (await get('/v/1/first-sample-title', 'age=1')).text(); assert.match(html, /<iframe src="https:\/\/play\.example\.com\/embed\/1001/);
+  for (const p of ['/', '/?sort=popular', '/?sort=constructor', '/c/couple', '/categories', '/search?q=first', '/search?q=%22*(', '/terms', '/privacy', '/records', '/sitemap.xml', '/sitemap-0.xml', '/sitemap-categories.xml', '/robots.txt']) assert.equal((await get(p, 'age=1')).status, 200, p);
+  assert.equal((await get('/c/amateur', 'age=1')).status, 404);
+  assert.equal((await post('/age', { next: '//evil.example' })).headers.get('location'), '/');
+  assert.equal((await post('/report', { video_id: '1', reason: 'consent' })).headers.get('location'), '/report?sent=2');
+  assert.equal((await get('/v/1/first-sample-title', 'age=1')).status, 404);
+  const login = await post('/admin/login', { password: 'bardzo-dlugie-haslo' }); const cookie = login.headers.get('set-cookie').split(';')[0];
+  assert.match((await post('/admin/login', { password: 'zle' })).headers.get('location'), /err=/);
+  assert.equal((await post('/admin/public', { on: '0' }, cookie)).status, 403);
+  for (const p of ['/admin', '/admin/feeds', '/admin/feeds/1', '/admin/videos', '/admin/videos?status=published&q=%25', '/admin/categories', '/admin/reports', '/admin/settings']) assert.equal((await get(p, cookie)).status, 200, p);
+  const csrf = /name="csrf" value="([^"]+)"/.exec(await (await get('/admin/reports', cookie)).text())[1];
+  await post('/admin/videos', { csrf, do: 'publish', ids: '1' }, cookie); assert.equal(db.prepare('SELECT status FROM videos WHERE id = 1').get().status, 'hidden');
+  await post('/admin/reports/1', { csrf, do: 'close' }, cookie); assert.equal(db.prepare('SELECT status FROM videos WHERE id = 1').get().status, 'published');
+  await post('/admin/feeds', { csrf, urls: 'https://a.example/1\nhttps://b.example/2\nzly', kind: 'active', interval_min: '60' }, cookie); assert.equal(db.prepare('SELECT count(*) n FROM feeds').get().n, 3);
+  process.env.CLOUDFLARE = '1'; t.after(() => delete process.env.CLOUDFLARE);
+  const gb = (p) => fetch(base + p, { headers: { 'cf-ipcountry': 'GB' } });
+  assert.equal((await gb('/')).status, 451); assert.equal((await gb('/report')).status, 200);
+});

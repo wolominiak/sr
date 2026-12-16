@@ -1,0 +1,22 @@
+{
+  "name": "video-portal",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "express": "^4.22.3",
+    "fast-xml-parser": "^5.12.1",
+    "geoip-country": "^5.0.202612161017"
+  },
+  "overrides": {
+    "ip-address": "^10.7.4"
+  }
+}

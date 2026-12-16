@@ -1,0 +1,177 @@
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { now, getSettings, recount } from './db.js';
+import { parseFeed, detectMapping, toItem } from './parse.js';
+import { hardMatch, customMatch, defaultCategoryState, norm, slugify } from './rules.js';
+
+const MAX_BYTES = 80 * 1024 * 1024;
+
+function isPrivate(ip) {
+  if (ip.startsWith('::ffff:')) return isPrivate(ip.slice(7));
+  if (isIP(ip) === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32)
+      || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128);
+  }
+  return /^(::1?$|f[cd]|fe[89ab]|ff)/i.test(ip);
+}
+
+async function assertPublic(url) {
+  if (!/^https?:$/.test(url.protocol)) throw new Error('Link feedu musi zaczynać się od http:// lub https://');
+  if (process.env.ALLOW_PRIVATE_FEEDS === '1') return;
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const ips = isIP(host) ? [host] : (await lookup(host, { all: true })).map((x) => x.address);
+  if (ips.some(isPrivate)) throw new Error('Link feedu prowadzi do adresu w sieci wewnętrznej.');
+}
+
+export async function download(address) {
+  let url = new URL(address);
+  for (let hop = 0; hop < 6; hop++) {
+    await assertPublic(url);
+    const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(180000),
+      headers: { 'user-agent': 'Mozilla/5.0 (compatible; FeedImporter/1.0)', accept: '*/*' } });
+    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) { url = new URL(res.headers.get('location'), url); continue; }
+    if (!res.ok) throw new Error(`Serwer feedu odpowiedział kodem ${res.status}.`);
+    const chunks = []; let size = 0;
+    for await (const c of res.body ?? []) {
+      size += c.length;
+      if (size > MAX_BYTES) throw new Error('Feed ma ponad 80 MB. Zmniejsz liczbę filmów w linku (Amount of urls).');
+      chunks.push(c);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  throw new Error('Za dużo przekierowań w linku feedu.');
+}
+
+export const feedUrl = (feed) => feed.url.replaceAll('{last_id}', String(feed.last_id)).replaceAll('%7Blast_id%7D', String(feed.last_id));
+
+export const sourceKey = (url) => new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+
+/** Pobiera próbkę do podglądu w panelu. Niczego nie zapisuje. */
+export async function previewFeed(feed, fetchText = download) {
+  const parsed = parseFeed(await fetchText(feedUrl({ ...feed, last_id: 0 })), feed);
+  const detected = detectMapping(parsed);
+  return { ...parsed, total: parsed.rows.length, rows: parsed.rows.slice(0, 5), detected };
+}
+
+export async function runFeed(db, feedId, fetchText = download) {
+  const feed = db.prepare('SELECT * FROM feeds WHERE id = ?').get(feedId);
+  if (!feed) throw new Error('Nie ma takiego feedu.');
+  const runId = db.prepare("INSERT INTO runs (feed_id, started_at, status) VALUES (?, ?, 'running')").run(feedId, now()).lastInsertRowid;
+  const c = { total: 0, added: 0, duplicates: 0, rejected: 0, removed: 0, invalid: 0 };
+  let status = 'ok', message = null;
+  try {
+    const parsed = parseFeed(await fetchText(feedUrl(feed)), feed);
+    c.total = parsed.rows.length;
+    if (!c.total) {
+      message = feed.url.includes('{last_id}') || feed.kind === 'deleted' ? 'Brak nowych pozycji.' : 'Feed jest pusty.';
+    } else {
+      const mapping = feed.mapping ? JSON.parse(feed.mapping) : detectMapping(parsed);
+      message = feed.kind === 'deleted' ? importDeleted(db, feed, parsed.rows, mapping, c) : importActive(db, feed, parsed.rows, mapping, c);
+      if (!feed.mapping) db.prepare('UPDATE feeds SET mapping = ? WHERE id = ?').run(JSON.stringify(mapping), feedId);
+    }
+  } catch (e) {
+    status = 'error';
+    message = e.name === 'TimeoutError' ? 'Serwer feedu nie odpowiedział w 3 minuty.' : e.cause?.code ? `Nie udało się połączyć z feedem (${e.cause.code}).` : e.message;
+  }
+  db.prepare(`UPDATE runs SET finished_at = ?, status = ?, total = ?, added = ?, duplicates = ?, rejected = ?, removed = ?,
+    invalid = ?, message = ? WHERE id = ?`).run(now(), status, c.total, c.added, c.duplicates, c.rejected, c.removed, c.invalid, message, runId);
+  db.prepare('UPDATE feeds SET next_run_at = ? WHERE id = ?').run(now() + feed.interval_min * 60, feedId);
+  db.prepare('DELETE FROM runs WHERE feed_id = ? AND id NOT IN (SELECT id FROM runs WHERE feed_id = ? ORDER BY id DESC LIMIT 100)').run(feedId, feedId);
+  return { status, message, ...c };
+}
+
+const inBatches = (db, rows, fn) => {
+  for (let i = 0; i < rows.length; i += 500) db.transaction(() => rows.slice(i, i + 500).forEach(fn)).immediate();
+};
+
+function importActive(db, feed, rows, mapping, c) {
+  if (mapping.embed === undefined || mapping.title === undefined) {
+    throw new Error('Nie rozpoznałem kolumny z tytułem albo kodem embed. Otwórz feed w panelu i wskaż kolumny ręcznie.');
+  }
+  const settings = getSettings(db);
+  const terms = settings.blocked_terms.split(/[\n,]/).map(norm).filter(Boolean);
+  const minDuration = Number(settings.min_duration) || 0;
+  const q = {
+    seen: db.prepare('SELECT 1 FROM videos WHERE (source_key = ? AND external_id = ?) OR embed_url = ?'),
+    dead: db.prepare('SELECT 1 FROM tombstones WHERE source_key = ? AND external_id = ?'),
+    cat: db.prepare('SELECT * FROM categories WHERE slug = ?'),
+    addCat: db.prepare('INSERT INTO categories (name, slug, status, locked) VALUES (?, ?, ?, ?)'),
+    catRejected: db.prepare('UPDATE categories SET rejected_count = rejected_count + 1 WHERE id = ?'),
+    add: db.prepare(`INSERT INTO videos (source_key, external_id, feed_id, title, slug, embed_url, thumb_url, duration, tags, status, created_at, published_at)
+      VALUES (@source_key, @external_id, @feed_id, @title, @slug, @embed_url, @thumb_url, @duration, @tags, @status, @at, @published_at)`),
+    link: db.prepare('INSERT OR IGNORE INTO video_categories VALUES (?, ?)'),
+  };
+  const items = rows.map((r) => toItem(r, mapping));
+
+  // Player może pochodzić tylko z domen zapisanych przy feedzie. Przy pierwszym imporcie bierzemy dominującą.
+  let hosts = feed.embed_hosts.split(/[\s,]+/).filter(Boolean);
+  if (!hosts.length) {
+    const tally = new Map();
+    for (const it of items) if (it.embed) tally.set(it.embed.hostname, (tally.get(it.embed.hostname) ?? 0) + 1);
+    const top = [...tally].sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (!top) throw new Error('W feedzie nie ma prawidłowych adresów playera. Włącz "Use embed code" w ustawieniach feedu.');
+    hosts = [top];
+    db.prepare('UPDATE feeds SET embed_hosts = ? WHERE id = ?').run(top, feed.id);
+  }
+
+  let maxId = feed.last_id, wrongHost = 0;
+  inBatches(db, items, (it) => {
+    if (/^\d{1,15}$/.test(it.external_id)) maxId = Math.max(maxId, Number(it.external_id));
+    if (!it.embed || !it.title || !it.external_id) { c.invalid++; return; }
+    if (!hosts.includes(it.embed.hostname)) { c.invalid++; wrongHost++; return; }
+    if (q.seen.get(feed.source_key, it.external_id, it.embed.href) || q.dead.get(feed.source_key, it.external_id)) { c.duplicates++; return; }
+    const cats = [];
+    for (const name of it.categories) {
+      const slug = slugify(name);
+      let cat = q.cat.get(slug);
+      if (!cat) {
+        const st = defaultCategoryState(name);
+        const label = name === name.toLowerCase() ? name.replace(/(^|\s)\p{L}/gu, (x) => x.toUpperCase()) : name;
+        q.addCat.run(label, slug, st.status, st.locked);
+        cat = q.cat.get(slug);
+      }
+      cats.push(cat);
+    }
+    const blocked = cats.filter((x) => x.status === 'blocked');
+    const text = [it.title, ...it.tags, ...it.categories].join(' | ');
+    if (blocked.length || hardMatch(it.title) || [...it.tags, ...it.categories].some(hardMatch) || customMatch(text, terms)
+      || (minDuration && it.duration && it.duration < minDuration)) {
+      blocked.forEach((b) => q.catRejected.run(b.id));
+      c.rejected++;
+      return;
+    }
+    const publish = feed.publish_mode === 'auto';
+    const id = q.add.run({
+      source_key: feed.source_key, external_id: it.external_id, feed_id: feed.id, title: it.title, slug: slugify(it.title),
+      embed_url: it.embed.href, thumb_url: it.thumb, duration: it.duration, tags: it.tags.join(', '),
+      status: publish ? 'published' : 'pending', at: now(), published_at: publish ? now() : null,
+    }).lastInsertRowid;
+    cats.forEach((cat) => q.link.run(cat.id, id));
+    c.added++;
+  });
+  db.prepare('UPDATE feeds SET last_id = ? WHERE id = ?').run(maxId, feed.id);
+  recount(db);
+  const notes = [];
+  if (mapping.categories === undefined) notes.push('Feed nie ma kolumny z kategoriami, więc filmy nie mają kategorii.');
+  if (mapping.thumb === undefined) notes.push('Nie rozpoznałem kolumny z miniaturą. Wskaż ją w ustawieniach feedu.');
+  if (wrongHost) notes.push(`${wrongHost} filmów ma player z innej domeny niż ${hosts.join(', ')}.`);
+  return notes.join(' ') || null;
+}
+
+function importDeleted(db, feed, rows, mapping, c) {
+  if (mapping.external_id === undefined && mapping.embed === undefined) {
+    throw new Error('Nie rozpoznałem kolumny z ID filmu. Otwórz feed w panelu i wskaż ją ręcznie.');
+  }
+  const kill = db.prepare(`UPDATE videos SET status = 'removed', status_reason = 'feed'
+    WHERE ((source_key = ? AND external_id = ?) OR embed_url = ?) AND status != 'removed'`);
+  const bury = db.prepare('INSERT OR IGNORE INTO tombstones VALUES (?, ?)');
+  inBatches(db, rows, (r) => {
+    const it = toItem(r, mapping);
+    if (!it.external_id) { c.invalid++; return; }
+    c.removed += kill.run(feed.source_key, it.external_id, it.embed?.href ?? '').changes;
+    bury.run(feed.source_key, it.external_id);
+  });
+  recount(db);
+  return null;
+}
