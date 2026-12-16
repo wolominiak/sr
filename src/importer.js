@@ -43,13 +43,43 @@ export async function download(address) {
   throw new Error('Za dużo przekierowań w linku feedu.');
 }
 
+const KVS_COLUMNS = { active: 'id|title|categories|tags|duration|main_screenshot|embed', deleted: 'id' };
+
+/** Linki /admin/feeds/ (TubeCorporate) same dostają potrzebne kolumny i tracą zablokowane kategorie. */
+export function prepareUrl(db, feed) {
+  const url = new URL(feedUrl(feed));
+  const q = url.searchParams;
+  if (!url.pathname.includes('/admin/feeds/') || q.get('feed_format') !== 'csv') return url.href;
+  q.set('csv_columns', KVS_COLUMNS[feed.kind] ?? KVS_COLUMNS.active);
+  if (!q.get('csv_separator')) q.set('csv_separator', '|');
+  const names = (q.get('categories') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+  if (feed.kind === 'active' && names.length) {
+    const find = db.prepare('SELECT status FROM categories WHERE slug = ?');
+    const allowed = names.filter((x) => !hardMatch(x) && (find.get(slugify(x)) ?? defaultCategoryState(x)).status === 'active');
+    if (!allowed.length) throw new Error('Wszystkie kategorie z tego linku są zablokowane. Odblokuj je w zakładce Kategorie albo wybierz inne w feedzie.');
+    q.set('categories', allowed.join(','));
+  }
+  return url.href;
+}
+
 export const feedUrl = (feed) => feed.url.replaceAll('{last_id}', String(feed.last_id)).replaceAll('%7Blast_id%7D', String(feed.last_id));
 
 export const sourceKey = (url) => new URL(url).hostname.replace(/^www\./, '').toLowerCase();
 
+/** Zablokowane kategorie z linku pokazujemy w panelu od razu, bo feed już ich nie przyśle. */
+export function registerCategories(db, address) {
+  const add = db.prepare('INSERT OR IGNORE INTO categories (name, slug, status, locked) VALUES (?, ?, ?, ?)');
+  db.transaction(() => {
+    for (const name of (new URL(address).searchParams.get('categories') ?? '').split(',').map((x) => x.trim()).filter((x) => x && x.length <= 40)) {
+      const st = defaultCategoryState(name);
+      if (st.status === 'blocked') add.run(name, slugify(name), st.status, st.locked);
+    }
+  })();
+}
+
 /** Pobiera próbkę do podglądu w panelu. Niczego nie zapisuje. */
-export async function previewFeed(feed, fetchText = download) {
-  const parsed = parseFeed(await fetchText(feedUrl({ ...feed, last_id: 0 })), feed);
+export async function previewFeed(db, feed, fetchText = download) {
+  const parsed = parseFeed(await fetchText(prepareUrl(db, { ...feed, last_id: 0 })), feed);
   const detected = detectMapping(parsed);
   return { ...parsed, total: parsed.rows.length, rows: parsed.rows.slice(0, 5), detected };
 }
@@ -61,7 +91,8 @@ export async function runFeed(db, feedId, fetchText = download) {
   const c = { total: 0, added: 0, duplicates: 0, rejected: 0, removed: 0, invalid: 0 };
   let status = 'ok', message = null;
   try {
-    const parsed = parseFeed(await fetchText(feedUrl(feed)), feed);
+    if (feed.kind === 'active') registerCategories(db, feed.url);
+    const parsed = parseFeed(await fetchText(prepareUrl(db, feed)), feed);
     c.total = parsed.rows.length;
     if (!c.total) {
       message = feed.url.includes('{last_id}') || feed.kind === 'deleted' ? 'Brak nowych pozycji.' : 'Feed jest pusty.';
@@ -141,7 +172,8 @@ function importActive(db, feed, rows, mapping, c) {
       c.rejected++;
       return;
     }
-    const publish = feed.publish_mode === 'auto';
+    // Bez kategorii filtr prawie nic nie wie o filmie, więc decyzja należy do człowieka.
+    const publish = feed.publish_mode === 'auto' && cats.length > 0;
     const id = q.add.run({
       source_key: feed.source_key, external_id: it.external_id, feed_id: feed.id, title: it.title, slug: slugify(it.title),
       embed_url: it.embed.href, thumb_url: it.thumb, duration: it.duration, tags: it.tags.join(', '),
@@ -153,7 +185,7 @@ function importActive(db, feed, rows, mapping, c) {
   db.prepare('UPDATE feeds SET last_id = ? WHERE id = ?').run(maxId, feed.id);
   recount(db);
   const notes = [];
-  if (mapping.categories === undefined) notes.push('Feed nie ma kolumny z kategoriami, więc filmy nie mają kategorii.');
+  if (mapping.categories === undefined) notes.push('Feed nie ma kolumny z kategoriami, więc wszystkie filmy czekają na akceptację.');
   if (mapping.thumb === undefined) notes.push('Nie rozpoznałem kolumny z miniaturą. Wskaż ją w ustawieniach feedu.');
   if (wrongHost) notes.push(`${wrongHost} filmów ma player z innej domeny niż ${hosts.join(', ')}.`);
   return notes.join(' ') || null;

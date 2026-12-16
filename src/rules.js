@@ -7,7 +7,7 @@ const HARD_TERMS = [
   'against his will', 'unconscious', 'passed out', 'drugged', 'blackmail', 'blackmailed', 'revenge porn',
   'hidden cam', 'hidden cams', 'hidden camera', 'hidden cameras', 'spy cam', 'spy cams', 'spycam', 'spy camera',
   'voyeur', 'voyeurs', 'voyeurism', 'changing room', 'changing rooms', 'upskirt', 'secretly filmed',
-  'secretly recorded', 'leaked', 'deepfake', 'deepfakes', 'deep fake', 'bestiality', 'zoophilia',
+  'secretly recorded', 'leaked', 'deepfake', 'deepfakes', 'deep fake', 'bestiality', 'zoophilia', 'stickam',
 ];
 const YOUNG_AGE = /(^|\D)(1[0-7]|[1-9]) ?(yo|y o|yr old|yrs old|year old|years old)( |$)/;
 
@@ -15,7 +15,8 @@ const YOUNG_AGE = /(^|\D)(1[0-7]|[1-9]) ?(yo|y o|yr old|yrs old|year old|years o
 const SOFT_CATEGORIES = [
   'celebrity', 'celebrities', 'amateur', 'amateurs', 'homemade', 'casting', 'exhibitionism', 'exhibitionist', 'flashing',
   'chaturbate', 'bongacams', 'cam4', 'stripchat', 'myfreecams', 'camsoda', 'livejasmin', 'webcam', 'webcams', 'onlyfans',
-  'teen', 'teens', 'schoolgirl', 'drunk', 'sleeping', 'public',
+  'runetki', 'ruscams', 'xlovecam', 'selfshot', 'dilettante', 'locker room',
+  'teen', 'teens', 'schoolgirl', 'emo', 'old young', 'old and young', 'drunk', 'sleeping', 'public',
 ];
 
 export const norm = (s) => String(s ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
@@ -38,7 +39,7 @@ export function customMatch(text, terms) {
 export function defaultCategoryState(name) {
   if (hardMatch(name)) return { status: 'blocked', locked: 1 };
   const n = norm(name);
-  if (SOFT_CATEGORIES.includes(n) || /^ai( |$)/.test(n)) return { status: 'blocked', locked: 0 };
+  if (SOFT_CATEGORIES.some((t) => hasTerm(n, t)) || hasTerm(n, 'ai')) return { status: 'blocked', locked: 0 };
   return { status: 'active', locked: 0 };
 }
 

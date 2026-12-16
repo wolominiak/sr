@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { html } from './html.js';
 import { getSettings, setSetting, setCategoryStatus, recount, now } from './db.js';
 import { cookies, limiter } from './auth.js';
-import { previewFeed, sourceKey } from './importer.js';
+import { previewFeed, sourceKey, registerCategories } from './importer.js';
 import { FIELDS } from './parse.js';
 import { REASONS, clock, clientIp, country } from './public.js';
 
@@ -86,7 +86,7 @@ ${todo.length > 0 && html`<section><h2>Do zrobienia</h2><ul class="todo">${todo.
 <div class="row"><label>Rodzaj<select name="kind">${sel('active', 'Filmy do dodania')}${sel('deleted', 'Lista usuniętych filmów')}</select></label>
 <label>Pobieraj<select name="interval_min">${INTERVALS.map(([v, l]) => sel(v, l, 60))}</select></label>
 <label>Nowe filmy<select name="publish_mode">${sel('pending', 'czekają na moją akceptację')}${sel('auto', 'publikuj od razu')}</select></label></div>
-<p class="hint">Obsługuję CSV, JSON i XML. Kategorie tworzą się same. Żeby pobierać tylko nowości, wpisz w polu "ID greater than" liczbę, a potem zamień ją w linku na <code>{last_id}</code>.</p><button class="main">Dodaj i pobierz</button></form></section>
+<p class="hint">Obsługuję CSV, JSON i XML. Kategorie tworzą się same, a w linkach z TubeCorporate sam uzupełniam kolumny. Żeby pobierać tylko nowości, wpisz w polu "ID greater than" liczbę, a potem zamień ją w linku na <code>{last_id}</code>.</p><button class="main">Dodaj i pobierz</button></form></section>
 ${feeds.length > 0 && html`<div class="scroll"><table><thead><tr><th>Feed</th><th>Ostatni import</th><th>Następny</th><th class="r">Na stronie</th><th class="r">Czeka</th><th></th></tr></thead><tbody>${feeds.map((f) => html`<tr class="${f.enabled ? '' : 'off'}"><td><a href="/admin/feeds/${f.id}">${f.name}</a><br><small>${f.kind === 'deleted' ? 'Lista usuniętych' : 'Filmy'}, ${INTERVALS.find(([v]) => v === f.interval_min)?.[1] ?? `co ${f.interval_min} min`}</small></td>
 <td>${f.run_status ? html`<span class="dot ${f.run_status}"></span>${f.run_status === 'running' ? 'Trwa' : when(f.started_at)}${f.message && html`<br><small>${f.message}</small>`}` : 'Czeka w kolejce'}</td><td>${f.enabled ? (f.next_run_at <= now() ? 'za chwilę' : when(f.next_run_at)) : 'wyłączony'}</td><td class="r">${n(f.live)}</td><td class="r">${f.pending ? html`<a href="/admin/videos?status=pending&feed=${f.id}">${n(f.pending)}</a>` : 0}</td>
 <td class="actions">${btn(res, `/admin/feeds/${f.id}/run`, 'Pobierz teraz')}${btn(res, `/admin/feeds/${f.id}/toggle`, f.enabled ? 'Wyłącz' : 'Włącz')}</td></tr>`)}</tbody></table></div>`}`);
@@ -102,6 +102,7 @@ ${feeds.length > 0 && html`<div class="scroll"><table><thead><tr><th>Feed</th><t
       const count = db.prepare('SELECT count(*) n FROM feeds WHERE source_key = ? AND kind = ?').get(key, kind).n;
       db.prepare('INSERT INTO feeds (name, url, kind, source_key, publish_mode, interval_min, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(`${key}${kind === 'deleted' ? ' - usunięte' : ''}${count ? ` ${count + 1}` : ''}`, url, kind, key, req.body.publish_mode === 'auto' ? 'auto' : 'pending', INTERVALS.some(([v]) => v === Number(req.body.interval_min)) ? Number(req.body.interval_min) : 60, now());
+      if (kind === 'active') registerCategories(db, url);
       added++;
     }
     tick();
@@ -112,7 +113,7 @@ ${feeds.length > 0 && html`<div class="scroll"><table><thead><tr><th>Feed</th><t
   r.get('/feeds/:feed', async (req, res) => {
     const f = req.feed, map = f.mapping ? JSON.parse(f.mapping) : null;
     let prev = null, error = null;
-    if (req.query.preview) { try { prev = await previewFeed(f, fetchText); } catch (e) { error = e.cause?.code ? `Nie udało się połączyć (${e.cause.code}).` : e.message; } }
+    if (req.query.preview) { try { prev = await previewFeed(db, f, fetchText); } catch (e) { error = e.cause?.code ? `Nie udało się połączyć (${e.cause.code}).` : e.message; } }
     const m = map ?? prev?.detected ?? {};
     const cols = prev?.columns ?? Array.from({ length: Math.max(12, ...Object.values(m).map((x) => x + 1)) }, (_, i) => `Kolumna ${i + 1}`);
     page(req, res, f.name, html`<p><a href="/admin/feeds">Wszystkie feedy</a></p>${error && html`<p class="note err">${error}</p>`}
@@ -135,6 +136,7 @@ ${prev && html`<section><h2>Podgląd</h2><p>Format ${prev.format.toUpperCase()},
     db.prepare('UPDATE feeds SET name=?, url=?, source_key=?, kind=?, interval_min=?, publish_mode=?, format=?, separator=?, embed_hosts=?, mapping=?, last_id=?, next_run_at=0 WHERE id=?').run(
       String(b.name).slice(0, 100), b.url.trim(), key, pick(b.kind, ['active', 'deleted'], f.kind), pick(Number(b.interval_min), INTERVALS.map(([v]) => v), 60), pick(b.publish_mode, ['auto', 'pending'], 'pending'),
       pick(b.format, ['auto', 'csv', 'json', 'xml'], 'auto'), pick(b.separator, ['auto', '|', ';', ',', 'tab'], 'auto'), String(b.embed_hosts ?? '').toLowerCase().trim(), keep ? JSON.stringify(map) : null, b.url.trim() === f.url ? f.last_id : 0, f.id);
+    if (b.kind !== 'deleted') registerCategories(db, b.url.trim());
     tick(); go(res, `/admin/feeds/${f.id}`, 'Zapisano. Feed pobierze się za chwilę.');
   });
   r.post('/feeds/:feed/run', (req, res) => { db.prepare('UPDATE feeds SET next_run_at = 0, enabled = 1 WHERE id = ?').run(req.feed.id); tick(); go(res, '/admin/feeds', `${req.feed.name}: pobieranie rusza za chwilę.`); });

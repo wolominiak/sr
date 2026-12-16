@@ -40,6 +40,8 @@ Serwer z 1 GB RAM potrzebuje pliku swap:
 ## Jak działa import
 
 - Formaty: CSV, JSON, XML, do 80 MB na feed. Separator i kolumny są rozpoznawane same, można je poprawić ręcznie.
+- Linki TubeCorporate (`/admin/feeds/`): kolumny ID, tytuł, kategorie, tagi, czas, miniatura i embed dodają się same. Zablokowane kategorie są usuwane z zapytania.
+- Film bez kategorii zawsze czeka na akceptację.
 - `{last_id}` w linku zamienia się na najwyższe pobrane ID, np. w parametrze "ID greater than".
 - Ten sam film z dwóch feedów jest dodawany raz.
 - Player jest przyjmowany tylko z domen zapisanych przy feedzie.

@@ -93,3 +93,14 @@ test('HTTP: wersja robocza, bramka wieku, zgłoszenie, panel', async (t) => {
   const gb = (p) => fetch(base + p, { headers: { 'cf-ipcountry': 'GB' } });
   assert.equal((await gb('/')).status, 451); assert.equal((await gb('/report')).status, 200);
 });
+test('link TubeCorporate: pełne kolumny, bez zablokowanych kategorii, układ jak w prawdziwym feedzie', async () => {
+  const db = openDb(':memory:'), cats = encodeURIComponent('AI Porn,Beach,Gay Amateur,Hidden Cam,Stickam,Teens (18+),Couple');
+  const id = addFeed(db, { url: `https://hclips.example/admin/feeds/embed/?categories=${cats}&feed_format=csv&limit=100&csv_separator=%7C&csv_columns=embed` });
+  let asked;
+  const r = await runFeed(db, id, async (u) => { asked = new URL(u).searchParams; return ['ID|Title|Categories|Tags|Duration|Main thumbnail|Embed code', ...[1, 2, 3].map((i) => `1072920${i}|Title ${i}|Beach,Couple${i === 3 ? ',Amateur' : ''}||19${i}0|https://img.example/contents/240x180/${i}.jpg|<iframe width="640" height="360" src="https://play.example.com/embed/1072920${i}/" frameborder="0" allowfullscreen></iframe>`)].join('\n'); });
+  assert.equal(asked.get('csv_columns'), 'id|title|categories|tags|duration|main_screenshot|embed'); assert.equal(asked.get('categories'), 'Beach,Couple');
+  assert.equal(r.status, 'ok', r.message); assert.equal(r.added, 2); assert.equal(r.rejected, 1);
+  const v = db.prepare('SELECT * FROM videos').get(); assert.equal(v.external_id, '10729201'); assert.equal(v.duration, 1910); assert.equal(v.thumb_url, 'https://img.example/contents/240x180/1.jpg');
+  const state = Object.fromEntries(db.prepare('SELECT * FROM categories').all().map((c) => [c.slug, `${c.status}${c.locked}`]));
+  assert.equal(state['hidden-cam'], 'blocked1'); assert.equal(state.stickam, 'blocked1'); assert.equal(state['gay-amateur'], 'blocked0'); assert.equal(state['teens-18'], 'blocked0'); assert.equal(state.beach, 'active0');
+});
