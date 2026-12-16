@@ -2,7 +2,7 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { now, getSettings, recount } from './db.js';
 import { parseFeed, detectMapping, toItem } from './parse.js';
-import { hardMatch, customMatch, defaultCategoryState, norm, slugify } from './rules.js';
+import { hardMatch, customMatch, defaultCategoryState, norm, slugify, segmentOf } from './rules.js';
 
 const MAX_BYTES = 80 * 1024 * 1024;
 
@@ -68,11 +68,11 @@ export const sourceKey = (url) => new URL(url).hostname.replace(/^www\./, '').to
 
 /** Zablokowane kategorie z linku pokazujemy w panelu od razu, bo feed już ich nie przyśle. */
 export function registerCategories(db, address) {
-  const add = db.prepare('INSERT OR IGNORE INTO categories (name, slug, status, locked) VALUES (?, ?, ?, ?)');
+  const add = db.prepare('INSERT OR IGNORE INTO categories (name, slug, status, locked, segment) VALUES (?, ?, ?, ?, ?)');
   db.transaction(() => {
     for (const name of (new URL(address).searchParams.get('categories') ?? '').split(',').map((x) => x.trim()).filter((x) => x && x.length <= 40)) {
       const st = defaultCategoryState(name);
-      if (st.status === 'blocked') add.run(name, slugify(name), st.status, st.locked);
+      if (st.status === 'blocked') add.run(name, slugify(name), st.status, st.locked, segmentOf(name));
     }
   })();
 }
@@ -125,15 +125,18 @@ function importActive(db, feed, rows, mapping, c) {
   const minDuration = Number(settings.min_duration) || 0;
   const q = {
     seen: db.prepare('SELECT 1 FROM videos WHERE (source_key = ? AND external_id = ?) OR embed_url = ?'),
+    thumb: db.prepare('UPDATE videos SET thumb_url = ? WHERE source_key = ? AND external_id = ? AND thumb_url IS NOT ?'),
     dead: db.prepare('SELECT 1 FROM tombstones WHERE source_key = ? AND external_id = ?'),
     cat: db.prepare('SELECT * FROM categories WHERE slug = ?'),
-    addCat: db.prepare('INSERT INTO categories (name, slug, status, locked) VALUES (?, ?, ?, ?)'),
+    addCat: db.prepare('INSERT INTO categories (name, slug, status, locked, segment) VALUES (?, ?, ?, ?, ?)'),
     catRejected: db.prepare('UPDATE categories SET rejected_count = rejected_count + 1 WHERE id = ?'),
-    add: db.prepare(`INSERT INTO videos (source_key, external_id, feed_id, title, slug, embed_url, thumb_url, duration, tags, status, created_at, published_at)
-      VALUES (@source_key, @external_id, @feed_id, @title, @slug, @embed_url, @thumb_url, @duration, @tags, @status, @at, @published_at)`),
+    add: db.prepare(`INSERT INTO videos (source_key, external_id, feed_id, title, slug, embed_url, thumb_url, duration, tags, segment, status, created_at, published_at)
+      VALUES (@source_key, @external_id, @feed_id, @title, @slug, @embed_url, @thumb_url, @duration, @tags, @segment, @status, @at, @published_at)`),
     link: db.prepare('INSERT OR IGNORE INTO video_categories VALUES (?, ?)'),
   };
   const items = rows.map((r) => toItem(r, mapping));
+  // Feed zwykle zaczyna się od najnowszych. Zapisujemy od najstarszych, żeby nowe były na górze strony.
+  if (Number(items[0].external_id) > Number(items.at(-1).external_id)) items.reverse();
 
   // Player może pochodzić tylko z domen zapisanych przy feedzie. Przy pierwszym imporcie bierzemy dominującą.
   let hosts = feed.embed_hosts.split(/[\s,]+/).filter(Boolean);
@@ -151,7 +154,10 @@ function importActive(db, feed, rows, mapping, c) {
     if (/^\d{1,15}$/.test(it.external_id)) maxId = Math.max(maxId, Number(it.external_id));
     if (!it.embed || !it.title || !it.external_id) { c.invalid++; return; }
     if (!hosts.includes(it.embed.hostname)) { c.invalid++; wrongHost++; return; }
-    if (q.seen.get(feed.source_key, it.external_id, it.embed.href) || q.dead.get(feed.source_key, it.external_id)) { c.duplicates++; return; }
+    if (q.seen.get(feed.source_key, it.external_id, it.embed.href) || q.dead.get(feed.source_key, it.external_id)) {
+      if (it.thumb) q.thumb.run(it.thumb, feed.source_key, it.external_id, it.thumb);
+      c.duplicates++; return;
+    }
     const cats = [];
     for (const name of it.categories) {
       const slug = slugify(name);
@@ -159,7 +165,7 @@ function importActive(db, feed, rows, mapping, c) {
       if (!cat) {
         const st = defaultCategoryState(name);
         const label = name === name.toLowerCase() ? name.replace(/(^|\s)\p{L}/gu, (x) => x.toUpperCase()) : name;
-        q.addCat.run(label, slug, st.status, st.locked);
+        q.addCat.run(label, slug, st.status, st.locked, segmentOf(name));
         cat = q.cat.get(slug);
       }
       cats.push(cat);
@@ -176,7 +182,7 @@ function importActive(db, feed, rows, mapping, c) {
     const publish = feed.publish_mode === 'auto' && cats.length > 0;
     const id = q.add.run({
       source_key: feed.source_key, external_id: it.external_id, feed_id: feed.id, title: it.title, slug: slugify(it.title),
-      embed_url: it.embed.href, thumb_url: it.thumb, duration: it.duration, tags: it.tags.join(', '),
+      embed_url: it.embed.href, thumb_url: it.thumb, duration: it.duration, tags: it.tags.join(', '), segment: segmentOf(it.categories),
       status: publish ? 'published' : 'pending', at: now(), published_at: publish ? now() : null,
     }).lastInsertRowid;
     cats.forEach((cat) => q.link.run(cat.id, id));

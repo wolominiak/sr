@@ -1,4 +1,4 @@
-import { openDb } from './db.js';
+import { openDb, enforceRules } from './db.js';
 import { createApp } from './app.js';
 import { startScheduler } from './scheduler.js';
 
@@ -8,6 +8,7 @@ if (password.length < 12) {
   process.exit(1);
 }
 const db = openDb();
+enforceRules(db);
 const scheduler = startScheduler(db);
 const port = Number(process.env.PORT) || 3000;
 const server = createApp(db, { password, tick: scheduler.tick }).listen(port, () => console.log(`Portal działa na porcie ${port}`));

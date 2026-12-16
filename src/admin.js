@@ -8,7 +8,7 @@ import { REASONS, clock, clientIp, country } from './public.js';
 
 const STATUS = { published: 'Opublikowane', pending: 'Do akceptacji', hidden: 'Ukryte', removed: 'Usunięte' };
 const REASON_PL = { consent: 'Brak zgody osoby w filmie', minor: 'Możliwa niepełnoletność', illegal: 'Przemoc, ukryta kamera, treść nielegalna', copyright: 'Prawa autorskie', broken: 'Film nie działa' };
-const WHY = { category: 'zablokowana kategoria', report: 'zgłoszenie', feed: 'usunięty u dostawcy', admin: 'decyzja admina' };
+const WHY = { category: 'zablokowana kategoria', report: 'zgłoszenie', rules: 'zasady treści', feed: 'usunięty u dostawcy', admin: 'decyzja admina' };
 const INTERVALS = [[15, 'co 15 minut'], [60, 'co godzinę'], [180, 'co 3 godziny'], [360, 'co 6 godzin'], [1440, 'raz dziennie']];
 const when = (t) => (t ? new Date(t * 1000).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short', timeZone: process.env.TZ || 'Atlantic/Reykjavik' }) : '-');
 const n = (x) => Number(x ?? 0).toLocaleString('pl-PL');
@@ -178,13 +178,13 @@ ${!list.length ? html`<p>Brak filmów w tym widoku.</p>` : html`<form method="po
       const f = videoFilter(Object.fromEntries(new URLSearchParams(String(req.body.back ?? ''))));
       if (f.status === 'pending') count = db.prepare(`UPDATE videos SET status = 'published', status_reason = NULL, published_at = ? WHERE id IN (SELECT v.id FROM videos v WHERE ${f.sql})`).run(now(), ...f.args).changes;
     } else {
-      const sql = { publish: `UPDATE videos SET status = 'published', status_reason = NULL, published_at = coalesce(published_at, ${now()}) WHERE id = ? AND status IN ('pending', 'hidden') AND NOT EXISTS (SELECT 1 FROM video_categories vc JOIN categories c ON c.id = vc.category_id WHERE vc.video_id = videos.id AND c.status = 'blocked') AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.video_id = videos.id AND r.status = 'open' AND r.reason != 'broken')`,
-        hide: "UPDATE videos SET status = 'hidden', status_reason = 'admin' WHERE id = ? AND status != 'removed'", remove: "UPDATE videos SET status = 'removed', status_reason = 'admin' WHERE id = ?" }[req.body.do];
+      const sql = { publish: `UPDATE videos SET status = 'published', status_reason = NULL, published_at = coalesce(published_at, ${now()}) WHERE id = ? AND status IN ('pending', 'hidden') AND coalesce(status_reason, '') != 'rules' AND NOT EXISTS (SELECT 1 FROM video_categories vc JOIN categories c ON c.id = vc.category_id WHERE vc.video_id = videos.id AND c.status = 'blocked') AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.video_id = videos.id AND r.status = 'open' AND r.reason != 'broken')`,
+        hide: "UPDATE videos SET status = 'hidden', status_reason = CASE WHEN status_reason = 'rules' THEN 'rules' ELSE 'admin' END WHERE id = ? AND status != 'removed'", remove: "UPDATE videos SET status = 'removed', status_reason = 'admin' WHERE id = ?" }[req.body.do];
       if (!ids.length || !sql) return go(res, back, 'Zaznacz najpierw filmy.', true);
       db.transaction(() => { for (const id of ids) count += db.prepare(sql).run(id).changes; })();
     }
     recount(db);
-    const skipped = req.body.do === 'publish' && count < ids.length ? ` Pominięto ${ids.length - count}: zablokowana kategoria albo otwarte zgłoszenie.` : '';
+    const skipped = req.body.do === 'publish' && count < ids.length ? ` Pominięto ${ids.length - count}: zablokowana kategoria, zasady treści albo otwarte zgłoszenie.` : '';
     go(res, back, `Zmieniono filmów: ${n(count)}.${skipped}`);
   });
 

@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { hardMatch, segmentOf } from './rules.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -37,6 +38,9 @@ CREATE TABLE IF NOT EXISTS video_categories (
   category_id INTEGER NOT NULL, video_id INTEGER NOT NULL, PRIMARY KEY (category_id, video_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS vc_video ON video_categories (video_id);
+CREATE TABLE IF NOT EXISTS view_days (
+  day INTEGER NOT NULL, video_id INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, video_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS tombstones (
   source_key TEXT NOT NULL, external_id TEXT NOT NULL, PRIMARY KEY (source_key, external_id)
 ) WITHOUT ROWID;
@@ -74,6 +78,44 @@ export const DEFAULTS = {
 
 export const now = () => Math.floor(Date.now() / 1000);
 
+function migrate(db) {
+  db.transaction(() => {
+    const has = (t, c) => db.pragma(`table_info(${t})`).some((x) => x.name === c);
+    const fresh = !has('videos', 'segment');
+    for (const [t, c, type] of [['videos', 'segment', "TEXT NOT NULL DEFAULT 'straight'"], ['videos', 'likes', 'INTEGER NOT NULL DEFAULT 0'],
+      ['videos', 'dislikes', 'INTEGER NOT NULL DEFAULT 0'], ['categories', 'segment', "TEXT NOT NULL DEFAULT 'straight'"]]) {
+      if (!has(t, c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${type}`);
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS vs_new ON videos (segment, status, published_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS vs_pop ON videos (segment, status, views DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS vs_long ON videos (segment, status, duration DESC, id DESC);`);
+    if (!fresh) return;
+    const set = db.prepare('UPDATE categories SET segment = ? WHERE id = ?');
+    for (const c of db.prepare('SELECT id, name FROM categories').all()) set.run(segmentOf(c.name), c.id);
+    for (const seg of ['gay', 'trans']) {
+      db.prepare('UPDATE videos SET segment = ? WHERE id IN (SELECT vc.video_id FROM video_categories vc JOIN categories c ON c.id = vc.category_id WHERE c.segment = ?)').run(seg, seg);
+    }
+  }).immediate();
+}
+
+/** Przy starcie: twarde zasady obejmują też to, co jest już w bazie. */
+export const enforceRules = (db) => db.transaction(() => {
+  const lock = db.prepare("UPDATE categories SET status = 'blocked', locked = 1 WHERE id = ?");
+  const hideCat = db.prepare(`UPDATE videos SET status = 'hidden', status_reason = 'rules'
+    WHERE status != 'removed' AND id IN (SELECT video_id FROM video_categories WHERE category_id = ?)`);
+  const hide = db.prepare("UPDATE videos SET status = 'hidden', status_reason = 'rules' WHERE id = ?");
+  let n = 0;
+  for (const c of db.prepare('SELECT * FROM categories').all()) {
+    const hard = hardMatch(c.name) || hardMatch(c.slug);
+    if (hard) { if (!c.locked || c.status !== 'blocked') lock.run(c.id); n += hideCat.run(c.id).changes; }
+  }
+  for (const v of db.prepare("SELECT id, title, tags FROM videos WHERE status IN ('published', 'pending')").all()) {
+    if (hardMatch(v.title) || v.tags.split(', ').some(hardMatch)) n += hide.run(v.id).changes;
+  }
+  recount(db);
+  return n;
+})();
+
 export function openDb(path = process.env.DB_PATH || './data/portal.db') {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path);
@@ -81,6 +123,7 @@ export function openDb(path = process.env.DB_PATH || './data/portal.db') {
   db.pragma('synchronous = NORMAL');
   db.pragma('busy_timeout = 10000');
   db.exec(SCHEMA);
+  migrate(db);
   db.prepare('INSERT OR IGNORE INTO settings VALUES (?, ?)').run('secret', randomBytes(32).toString('hex'));
   return db;
 }

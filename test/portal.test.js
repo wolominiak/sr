@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openDb, setSetting, setCategoryStatus, now } from '../src/db.js';
+import { openDb, setSetting, setCategoryStatus, enforceRules, now } from '../src/db.js';
 import { parseFeed, detectMapping, toItem, embedUrl, seconds } from '../src/parse.js';
 import { runFeed } from '../src/importer.js';
 import { hardMatch } from '../src/rules.js';
 import { createApp } from '../src/app.js';
 
 const line = (id, title, cats, tags = 'one, two, three') => `${id}|${title}|${300 + (id % 90)}|https://cdn.example.com/${id}.jpg|<iframe src="https://play.example.com/embed/${id}/?c=23168" width="640" height="360"></iframe>|${cats}|${tags}`;
-const CSV = [line(1001, 'First sample title', 'Outdoor,Couple'), line(1002, 'Second one, with comma', 'Couple'), line(1003, 'Third "quoted" title', 'Changing Room,Couple'), line(1004, 'Fourth title here', 'Amateur'), line(1005, 'Hidden camera clip', 'Couple')].join('\n');
+const CSV = [line(1001, 'First sample title', 'Outdoor,Couple'), line(1002, 'Second one, with comma', 'Couple'), line(1003, 'Third "quoted" title', 'Changing Room,Couple'), line(1004, 'Fourth title here', 'Celebrity'), line(1005, 'Hidden camera clip', 'Couple')].join('\n');
 const addFeed = (db, x = {}) => { const f = { url: 'https://feeds.example.com/a', kind: 'active', publish_mode: 'auto', ...x }; return db.prepare("INSERT INTO feeds (name, url, kind, source_key, publish_mode, created_at) VALUES ('t', ?, ?, 'feeds.example.com', ?, ?)").run(f.url, f.kind, f.publish_mode, now()).lastInsertRowid; };
 const count = (db, s) => db.prepare('SELECT count(*) n FROM videos WHERE status = ?').get(s).n;
 
@@ -47,10 +47,10 @@ test('import: kategorie, blokady, powtórka, usunięte', async () => {
   let r = await runFeed(db, id, async () => CSV);
   assert.equal(r.status, 'ok', r.message); assert.equal(r.added, 2); assert.equal(r.rejected, 3);
   const cats = Object.fromEntries(db.prepare('SELECT * FROM categories').all().map((c) => [c.slug, c]));
-  assert.equal(cats.couple.video_count, 2); assert.equal(cats['changing-room'].locked, 1); assert.equal(cats.amateur.status, 'blocked'); assert.equal(cats.amateur.locked, 0);
+  assert.equal(cats.couple.video_count, 2); assert.equal(cats['changing-room'].locked, 1); assert.equal(cats.celebrity.status, 'blocked'); assert.equal(cats.celebrity.locked, 0);
   r = await runFeed(db, id, async () => CSV); assert.equal(r.added, 0); assert.equal(r.duplicates, 2);
   assert.equal(setCategoryStatus(db, cats['changing-room'].id, 'active'), false);
-  setCategoryStatus(db, cats.amateur.id, 'active');
+  setCategoryStatus(db, cats.celebrity.id, 'active');
   r = await runFeed(db, id, async () => CSV); assert.equal(r.added, 1);
   const del = addFeed(db, { kind: 'deleted', url: 'https://feeds.example.com/d' });
   r = await runFeed(db, del, async () => '1001\n2000'); assert.equal(r.removed, 1, r.message);
@@ -76,8 +76,11 @@ test('HTTP: wersja robocza, bramka wieku, zgłoszenie, panel', async (t) => {
   let html = await (await get('/v/1/first-sample-title')).text();
   assert.match(html, /Adults only/); assert.doesNotMatch(html, /<iframe|cdn\.example/);
   html = await (await get('/v/1/first-sample-title', 'age=1')).text(); assert.match(html, /<iframe src="https:\/\/play\.example\.com\/embed\/1001/);
-  for (const p of ['/', '/?sort=popular', '/?sort=constructor', '/c/couple', '/categories', '/search?q=first', '/search?q=%22*(', '/terms', '/privacy', '/records', '/sitemap.xml', '/sitemap-0.xml', '/sitemap-categories.xml', '/robots.txt']) assert.equal((await get(p, 'age=1')).status, 200, p);
-  assert.equal((await get('/c/amateur', 'age=1')).status, 404);
+  for (const p of ['/', '/?sort=popular', '/?sort=constructor', '/c/couple', '/categories', '/search?q=first', '/search?q=%22*(', '/terms', '/privacy', '/records', '/sitemap.xml', '/sitemap-0.xml', '/sitemap-categories.xml', '/robots.txt', '/videos', '/videos?sort=long', '/gay', '/trans', '/search', '/favorites', '/favorites/list?ids=1,2,x']) assert.equal((await get(p, 'age=1')).status, 200, p);
+  assert.deepEqual(await (await post('/vote', { id: '2', v: 'up' }, 'age=1')).json(), { likes: 1, dislikes: 0 });
+  assert.deepEqual(await (await post('/vote', { id: '2', v: 'up' }, 'age=1')).json(), { likes: 1, dislikes: 0 });
+  assert.equal((await post('/vote', { id: '2', v: 'up' })).status, 400); assert.equal((await get('/', 'age=1; seg=gay')).headers.get('location'), '/gay');
+  assert.equal((await get('/c/celebrity', 'age=1')).status, 404);
   assert.equal((await post('/age', { next: '//evil.example' })).headers.get('location'), '/');
   assert.equal((await post('/report', { video_id: '1', reason: 'consent' })).headers.get('location'), '/report?sent=2');
   assert.equal((await get('/v/1/first-sample-title', 'age=1')).status, 404);
@@ -94,13 +97,23 @@ test('HTTP: wersja robocza, bramka wieku, zgłoszenie, panel', async (t) => {
   assert.equal((await gb('/')).status, 451); assert.equal((await gb('/report')).status, 200);
 });
 test('link TubeCorporate: pełne kolumny, bez zablokowanych kategorii, układ jak w prawdziwym feedzie', async () => {
-  const db = openDb(':memory:'), cats = encodeURIComponent('AI Porn,Beach,Gay Amateur,Hidden Cam,Stickam,Teens (18+),Couple');
+  const db = openDb(':memory:'), cats = encodeURIComponent('AI Porn,Beach,Gay Public,Hidden Cam,Stickam,Couple');
   const id = addFeed(db, { url: `https://hclips.example/admin/feeds/embed/?categories=${cats}&feed_format=csv&limit=100&csv_separator=%7C&csv_columns=embed` });
   let asked;
-  const r = await runFeed(db, id, async (u) => { asked = new URL(u).searchParams; return ['ID|Title|Categories|Tags|Duration|Main thumbnail|Embed code', ...[1, 2, 3].map((i) => `1072920${i}|Title ${i}|Beach,Couple${i === 3 ? ',Amateur' : ''}||19${i}0|https://img.example/contents/240x180/${i}.jpg|<iframe width="640" height="360" src="https://play.example.com/embed/1072920${i}/" frameborder="0" allowfullscreen></iframe>`)].join('\n'); });
+  const r = await runFeed(db, id, async (u) => { asked = new URL(u).searchParams; return ['ID|Title|Categories|Tags|Duration|Main thumbnail|Embed code', ...[1, 2, 3].map((i) => `1072920${i}|Title ${i}|Beach,Couple${i === 3 ? ',Celebrity' : ''}||19${i}0|https://img.example/contents/240x180/${i}.jpg|<iframe width="640" height="360" src="https://play.example.com/embed/1072920${i}/" frameborder="0" allowfullscreen></iframe>`)].join('\n'); });
   assert.equal(asked.get('csv_columns'), 'id|title|categories|tags|duration|main_screenshot|embed'); assert.equal(asked.get('categories'), 'Beach,Couple');
   assert.equal(r.status, 'ok', r.message); assert.equal(r.added, 2); assert.equal(r.rejected, 1);
   const v = db.prepare('SELECT * FROM videos').get(); assert.equal(v.external_id, '10729201'); assert.equal(v.duration, 1910); assert.equal(v.thumb_url, 'https://img.example/contents/240x180/1.jpg');
   const state = Object.fromEntries(db.prepare('SELECT * FROM categories').all().map((c) => [c.slug, `${c.status}${c.locked}`]));
-  assert.equal(state['hidden-cam'], 'blocked1'); assert.equal(state.stickam, 'blocked1'); assert.equal(state['gay-amateur'], 'blocked0'); assert.equal(state['teens-18'], 'blocked0'); assert.equal(state.beach, 'active0');
+  assert.equal(state['hidden-cam'], 'blocked1'); assert.equal(state.stickam, 'blocked1'); assert.equal(state['gay-public'], 'blocked0'); assert.equal(state.beach, 'active0');
+});
+test('przy starcie zasady obejmują filmy i kategorie już zapisane w bazie', async () => {
+  const db = openDb(':memory:'), id = addFeed(db); await runFeed(db, id, async () => CSV);
+  db.prepare("INSERT INTO categories (name, slug, status) VALUES ('Voyeur', 'voyeur', 'active')").run();
+  const cat = db.prepare("SELECT id FROM categories WHERE slug = 'voyeur'").get().id;
+  db.prepare('INSERT INTO video_categories VALUES (?, 1)').run(cat);
+  db.prepare("UPDATE videos SET title = 'Secretly recorded clip' WHERE id = 2").run();
+  enforceRules(db);
+  assert.equal(count(db, 'published'), 0); assert.equal(db.prepare('SELECT count(*) n FROM videos WHERE status_reason = ?').get('rules').n, 2);
+  assert.equal(setCategoryStatus(db, cat, 'active'), false); assert.equal(count(db, 'pending'), 0);
 });

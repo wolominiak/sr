@@ -47,10 +47,16 @@ Serwer z 1 GB RAM potrzebuje pliku swap:
 - Player jest przyjmowany tylko z domen zapisanych przy feedzie.
 - Film usunięty w panelu lub u dostawcy nie wraca przy następnym imporcie.
 
+## Wygląd
+
+- Działy Straight, Gay i Trans tworzą się z nazw kategorii dostawcy. Wybór zapamiętuje się w przeglądarce odwiedzającego.
+- "Trending this week" pojawia się, gdy co najmniej 6 filmów ma wyświetlenia z ostatnich 7 dni.
+- Nazwę i hasło zmienisz w Ustawieniach, kolory na początku pliku `public/site.css` (`:root`), znak w `src/icons.js`.
+
 ## Zasady treści
 
-- Słowa i kategorie o braku zgody, ukrytej kamerze i niepełnoletności są odrzucane zawsze (`src/rules.js`).
-- Kategorie o podwyższonym ryzyku (np. Amateur, Celebrity, AI, serwisy z kamerkami) są zablokowane na start. Można je odblokować.
+- Słowa i kategorie o braku zgody, ukrytej kamerze i niepełnoletności są odrzucane zawsze (`src/rules.js`). Przy każdym starcie te same zasady ukrywają pasujące filmy, które są już w bazie.
+- Kategorie o podwyższonym ryzyku (Celebrity, Public, AI) są zablokowane na start. Można je odblokować.
 - Filtr czyta tytuły, tagi i kategorie. Nie ogląda filmów, więc nie zastępuje ręcznej kontroli.
 - Zgłoszenie dotyczące zgody, wieku, prawa lub praw autorskich od razu ukrywa film.
 - Potwierdzenie "I am 18 or older" nie jest weryfikacją wieku. Kraje, które jej wymagają, są domyślnie zablokowane.
